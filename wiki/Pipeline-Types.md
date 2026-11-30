@@ -252,6 +252,7 @@ end_param: "to"
 date_format: "%Y-%m-%d"
 # window_end: today | yesterday      (default: today)
 # per_period_requests: true          (one request per day, for single-date APIs)
+# load_batch_days: 90                (load and commit the window 90 days at a time)
 # pagination: { ... }                (paginates the window when set)
 ```
 
@@ -267,6 +268,39 @@ Backfill a specific range with the standard override (wins over the watermark):
 ```bash
 saga ingest --select "api__myservice__events" --start-value-override 2024-03-01 --end-value-override 2024-03-31
 ```
+
+#### Long windows: `load_batch_days`
+
+By default the whole window is one load, so nothing is committed until every
+row has been fetched. On a first run or a backfill covering years, a failure
+near the end loses all of it. `load_batch_days` splits the window into
+consecutive batches of at most that many days, oldest first, and loads each
+before the next is fetched:
+
+```yaml
+load_batch_days: 90
+```
+
+- A run that fails keeps the batches it had loaded. The next incremental run
+  resumes from them, because the window starts at the newest date in the table.
+- The log has one line per batch when it starts and one when it is committed.
+- It combines with `per_period_requests` (one request per day inside each
+  batch), with `pagination`, and with a `_fetch_window` override, which is
+  called once per batch.
+- Every batch is a complete load, also one with no rows, so many small batches
+  add load overhead. Size it to how much work you can afford to redo, not to
+  the request size.
+- It is refused with `write_disposition: replace` (every batch would replace
+  the table) and with `min_rows` (the row count is checked per load, so a batch
+  covering a quiet period would fail the run).
+- Load records in `_saga_load_info` are written when the run finishes. A run
+  that fails partway leaves its committed batches without them.
+
+A backfill with `--start-value-override` does **not** resume by itself: the
+override wins over the watermark, so running the same command again starts from
+the first batch. Take the last "committed" line from the failed run's log and
+restart from the day after it. With `merge` a full rerun only costs time; with
+`append` it loads the committed batches a second time.
 
 When the API doesn't take the window as plain query params — a report body, a
 custom cursor, per-row enrichment — subclass `DateWindowApiPipeline` and override
@@ -320,6 +354,21 @@ class MySourcePipeline(DateWindowResolver, BasePipeline):
 `resolve_window()` reads the watermark via `self.destination.get_max_column_value`,
 so the host just needs the standard `BasePipeline` attributes (`destination`,
 `pipeline`, `table_name`).
+
+To support `load_batch_days` in such a pipeline, make `extract_data` a generator
+that yields one resource per batch from `load_batches(start, end)`. Each resource
+is loaded before the next is asked for, so fetch a batch inside the loop:
+
+```python
+def extract_data(self):
+    start, end = self.resolve_window()
+    for batch_start, batch_end in self.load_batches(start, end):
+        rows = self.client.fetch(batch_start, batch_end)
+        yield dlt.resource(rows, name=self.table_name), "…"
+```
+
+`load_batches` returns the whole window as one batch when `load_batch_days` is
+unset, so the same loop serves both cases.
 
 Some tables in the same adapter may not be windowed, for example a full dump of
 reference data. To stamp them with the run's date, call `window_end_date()` (today

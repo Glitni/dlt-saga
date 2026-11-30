@@ -118,7 +118,7 @@ These are the attributes and methods available to pipeline implementations.
 
 | Method | Required | Description |
 |--------|----------|-------------|
-| `extract_data()` | **Yes** | Return `List[Tuple[resource, description]]` — the resources to load |
+| `extract_data()` | **Yes** | Return the `(resource, description)` pairs to load, as a list or a generator. Each pair is loaded before the next is asked for, so a generator can fetch a later one after the earlier ones are committed |
 
 #### Methods Available to Subclasses
 

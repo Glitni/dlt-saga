@@ -417,8 +417,9 @@ class {class_name}Config(DateWindowApiConfig):
 
     Inherits the date-window vocabulary from DateWindowApiConfig — ``overlap``,
     ``timezone``, ``window_end``, ``on_first_run``, ``start_param`` / ``end_param``
-    / ``date_format``, ``per_period_requests`` — plus every REST field from
-    ApiConfig and ``incremental_column`` / ``initial_value`` from BaseConfig.
+    / ``date_format``, ``per_period_requests``, ``load_batch_days`` — plus every
+    REST field from ApiConfig and ``incremental_column`` / ``initial_value`` from
+    BaseConfig.
 
     Add source-specific fields here only when the inherited config can't express
     them, and validate them in ``__post_init__`` (calling ``super().__post_init__()``
@@ -505,6 +506,7 @@ end_param: "to"
 date_format: "%Y-%m-%d"
 # window_end: today                # or "yesterday" to load only complete days
 # per_period_requests: true        # one request per day (single-date APIs)
+# load_batch_days: 90              # load and commit long windows 90 days at a time
 # pagination: {{ type: offset, limit: 100 }}   # paginates within the window
 """
 

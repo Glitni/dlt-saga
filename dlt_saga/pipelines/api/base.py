@@ -13,7 +13,6 @@ from typing import (
     Dict,
     Iterable,
     Iterator,
-    List,
     Optional,
     Tuple,
     Type,
@@ -936,7 +935,7 @@ class BaseApiPipeline(BasePipeline):
         """
         return type(self).fetch_data is BaseApiPipeline.fetch_data
 
-    def extract_data(self) -> List[Tuple[Any, str]]:
+    def extract_data(self) -> Iterable[Tuple[Any, str]]:
         """Extract data from API.
 
         This is the main method called by BasePipeline.run().

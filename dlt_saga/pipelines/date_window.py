@@ -16,7 +16,7 @@ over ``BaseApiPipeline``) and can be mixed into custom-client pipelines (a plain
 import logging
 from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta
-from typing import Any, Iterator, Optional, Tuple
+from typing import Any, Iterator, List, Optional, Tuple
 from zoneinfo import ZoneInfo
 
 from dlt_saga.pipelines.base_config import BaseConfig
@@ -92,12 +92,32 @@ class DateWindowConfig(BaseConfig):
         },
     )
 
+    load_batch_days: Optional[int] = field(
+        default=None,
+        metadata={
+            "description": (
+                "Load the window in consecutive batches of at most this many "
+                "days, oldest first, each loaded and committed before the next "
+                "is fetched. Unset (default): the whole window is one load. "
+                "Set it for long first runs and backfills, so a failure keeps "
+                "the batches already loaded and the next incremental run "
+                "resumes from them. Not with write_disposition replace or "
+                "min_rows."
+            ),
+            "minimum": 1,
+        },
+    )
+
     def __post_init__(self):
         """Validate configuration after initialization."""
         super().__post_init__()
 
         if self.overlap < 0:
             raise ValueError(f"overlap must be >= 0, got {self.overlap}")
+        if self.load_batch_days is not None and self.load_batch_days < 1:
+            raise ValueError(
+                f"load_batch_days must be >= 1, got {self.load_batch_days}"
+            )
         if self.window_end not in _WINDOW_END_VALUES:
             raise ValueError(
                 f"window_end must be one of {_WINDOW_END_VALUES}, got '{self.window_end}'"
@@ -146,6 +166,7 @@ class DateWindowResolver:
     destination_database: str
     pipeline: Any
     table_name: str
+    target_writer: Any
     logger: Any
 
     @property
@@ -280,6 +301,54 @@ class DateWindowResolver:
         while current <= end:
             yield current
             current += timedelta(days=1)
+
+    def load_batches(self, start: date, end: date) -> List[Tuple[date, date]]:
+        """Split ``[start, end]`` into the batches to load one at a time.
+
+        Consecutive ``(batch_start, batch_end)`` ranges of at most
+        ``load_batch_days`` days, oldest first; the whole window as one batch
+        when it is unset. A host yields one resource per batch from
+        ``extract_data``: ``BasePipeline.run`` loads each before asking for the
+        next, so a batch is committed before the following one is fetched.
+
+        Raises:
+            ValueError: If ``load_batch_days`` is set on a pipeline whose write
+                disposition or row guard only makes sense for a single load.
+        """
+        batch_days = self.window_config.load_batch_days
+        if not batch_days:
+            return [(start, end)]
+        self._check_load_batching()
+
+        batches = []
+        batch_start = start
+        while batch_start <= end:
+            batch_end = min(batch_start + timedelta(days=batch_days - 1), end)
+            batches.append((batch_start, batch_end))
+            batch_start = batch_end + timedelta(days=1)
+        self.logger.info(
+            f"Loading {start} -> {end} in {len(batches)} batch(es) of up to "
+            f"{batch_days} day(s)"
+        )
+        return batches
+
+    def _check_load_batching(self) -> None:
+        """Reject ``load_batch_days`` where a batch per load gives a wrong result."""
+        target = self.target_writer.config
+        if target.write_disposition.replace("+historize", "") == "replace":
+            raise ValueError(
+                f"load_batch_days is set on '{self.table_name}' with "
+                "write_disposition replace: every batch would replace the table, "
+                "leaving only the last one. Use merge or append, or remove "
+                "load_batch_days."
+            )
+        if target.min_rows is not None:
+            raise ValueError(
+                f"load_batch_days is set on '{self.table_name}' together with "
+                "min_rows: the row count is checked per load, so a batch covering "
+                "a quiet period would fail the run after earlier batches were "
+                "committed. Remove one of them."
+            )
 
     @staticmethod
     def _to_date(value: Any) -> date:

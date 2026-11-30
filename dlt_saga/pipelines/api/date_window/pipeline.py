@@ -54,7 +54,7 @@ class DateWindowApiPipeline(DateWindowResolver, BaseApiPipeline):
     # Fetch
     # ------------------------------------------------------------------
 
-    def extract_data(self) -> List[Tuple[Any, str]]:
+    def extract_data(self) -> Iterable[Tuple[Any, str]]:
         """Resolve the window, fetch it, and wrap the records in a dlt resource.
 
         Overrides the base ``extract_data`` (rather than ``fetch_data``) so the
@@ -66,6 +66,11 @@ class DateWindowApiPipeline(DateWindowResolver, BaseApiPipeline):
         is never fully materialized in memory. Window resolution and request
         validation still happen eagerly here, so a misconfigured pipeline fails
         before the resource is built rather than mid-load.
+
+        With ``load_batch_days`` the window becomes one resource per batch,
+        each fetched only after the batch before it has been loaded. A subclass
+        that wraps this method must pass the pairs on one at a time: collecting
+        them into a list fetches every batch before the first is loaded.
         """
         start, end = self.resolve_window()
 
@@ -73,11 +78,31 @@ class DateWindowApiPipeline(DateWindowResolver, BaseApiPipeline):
             self.logger.info(
                 f"Window start {start} is after end {end} — nothing to load this run."
             )
-            records: Iterable[Any] = []
-        else:
-            # Eager (validation, request shape); the returned iterator is lazy.
-            records = self._fetch_window(start, end)
+            return [self._resource([])]
 
+        batches = self.load_batches(start, end)
+        if len(batches) == 1:
+            # Eager (validation, request shape); the returned iterator is lazy.
+            return [self._resource(self._fetch_window(start, end))]
+        return self._iter_batch_resources(batches)
+
+    def _iter_batch_resources(
+        self, batches: List[Tuple[date, date]]
+    ) -> Iterator[Tuple[Any, str]]:
+        """Yield one resource per load batch, fetching a batch when it is asked for."""
+        total = len(batches)
+        for number, (batch_start, batch_end) in enumerate(batches, start=1):
+            self.logger.info(
+                f"Load batch {number}/{total}: {batch_start} -> {batch_end}"
+            )
+            yield self._resource(self._fetch_window(batch_start, batch_end))
+            # Reached only once the batch has been loaded.
+            self.logger.info(
+                f"Load batch {number}/{total} committed: {batch_start} -> {batch_end}"
+            )
+
+    def _resource(self, records: Iterable[Any]) -> Tuple[Any, str]:
+        """Wrap records in this pipeline's dlt resource, with its description."""
         resource = dlt.resource(
             iter(records),
             name=self.table_name,
@@ -86,7 +111,7 @@ class DateWindowApiPipeline(DateWindowResolver, BaseApiPipeline):
         description = (
             f"Data from {self.window_config.base_url}{self.window_config.endpoint}"
         )
-        return [(resource, description)]
+        return resource, description
 
     def _fetch_window(self, start: date, end: date) -> Iterable[Any]:
         """Fetch all records in the ``[start, end]`` window. The main override point.
