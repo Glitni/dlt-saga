@@ -18,7 +18,7 @@ import importlib
 import logging
 import threading
 import types
-from typing import Dict, Optional, Tuple, Type
+from typing import Dict, List, Optional, Tuple, Type
 
 logger = logging.getLogger(__name__)
 
@@ -371,10 +371,18 @@ def _resolve_from_config_path(pipeline_group: str, config_path: str) -> Optional
 # ---------------------------------------------------------------------------
 
 
-def discover_implementations() -> list[dict]:
+def discover_implementations(
+    unimportable: Optional[List[Tuple[str, str]]] = None,
+) -> list[dict]:
     """Discover all available pipeline implementations.
 
     Scans built-in and external pipeline packages and returns metadata for each.
+    A ``pipeline.py`` that fails to import (typically a dependency that is not
+    installed) is left out.
+
+    Args:
+        unimportable: When given, receives ``(adapter, error)`` for each
+            ``pipeline.py`` left out because it could not be imported.
 
     Returns:
         List of dicts with keys: namespace, path, module, class_name, source.
@@ -400,19 +408,23 @@ def discover_implementations() -> list[dict]:
         ):
             if not modname.endswith(".pipeline"):
                 continue
-            # Skip if it's a sub-module of a pipeline module
-            # (e.g., pipeline.something — shouldn't exist but guard)
-            try:
-                mod = importlib.import_module(modname)
-                cls = _find_pipeline_class(mod)
-            except (ImportError, AttributeError):
-                continue
-
             # Build the adapter value from the module path
             # e.g., dlt_saga.pipelines.api.genesyscloud.pipeline → api.genesyscloud
             relative = modname.removeprefix(f"{base_module}.")
             impl_path = relative.removesuffix(".pipeline")
             full_impl = f"{namespace}.{impl_path}" if impl_path else namespace
+
+            # Skip if it's a sub-module of a pipeline module
+            # (e.g., pipeline.something — shouldn't exist but guard)
+            try:
+                mod = importlib.import_module(modname)
+                cls = _find_pipeline_class(mod)
+            except ImportError as error:
+                if unimportable is not None:
+                    unimportable.append((full_impl, f"{type(error).__name__}: {error}"))
+                continue
+            except AttributeError:
+                continue
 
             results.append(
                 {

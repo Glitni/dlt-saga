@@ -13,6 +13,8 @@ logger = logging.getLogger(__name__)
 
 
 class GoogleSheetsPipeline(BasePipeline):
+    """Loads a sheet from a Google Sheets spreadsheet."""
+
     config_class: ClassVar[Type[GSheetsConfig]] = GSheetsConfig
 
     def __init__(self, config: Dict[str, Any], log_prefix: str = None):

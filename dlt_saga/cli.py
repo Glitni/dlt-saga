@@ -2359,13 +2359,16 @@ def notify(
 
 @app.command("ai-setup")
 def ai_setup():
-    """Generate an AI context file for this project.
+    """Generate the AI context files for this project.
 
-    Writes saga_ai_context.md to the current directory, containing framework
-    patterns and implementation guidance that AI coding assistants can use.
+    Writes two files to the current directory for AI coding assistants:
+    saga_ai_context.md, with framework patterns and implementation guidance,
+    and saga_config_reference.md, listing every adapter and config key
+    available in this project (built-in and from its adapter packages), the
+    keys of the project-level files, and every command with its options.
 
-    The generated file is version-stamped. Re-run after upgrading dlt-saga to
-    keep it current.
+    Re-run after upgrading dlt-saga or adding an adapter; `saga doctor` reports
+    when either file is outdated.
 
     Examples:
         saga ai-setup

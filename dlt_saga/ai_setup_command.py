@@ -1,4 +1,9 @@
-"""saga ai-setup — generate AI context file for the current project."""
+"""saga ai-setup — generate the AI context files for the current project.
+
+Two files: ``saga_ai_context.md``, the hand-written guide shipped with the
+package, and ``saga_config_reference.md``, every adapter, config key and command
+available in the project, rendered from its config classes and the CLI.
+"""
 
 from __future__ import annotations
 
@@ -12,8 +17,9 @@ from pathlib import Path
 
 logger = logging.getLogger(__name__)
 
-# The generated file name in the user's project root.
+# The generated file names in the user's project root.
 AI_CONTEXT_FILENAME = "saga_ai_context.md"
+CONFIG_REFERENCE_FILENAME = "saga_config_reference.md"
 
 # Embedded in the generated file to detect content changes across versions.
 _TEMPLATE_HASH_PREFIX = "<!-- template-hash: "
@@ -65,11 +71,13 @@ def _get_generated_hash(project_dir: Path) -> str | None:
 
 
 def check_staleness(project_dir: Path) -> str | None:
-    """Check if the AI context file is outdated.
+    """Check if the generated AI context files are outdated.
 
-    Compares the template hash embedded in the generated file against the
-    current template shipped with the package. Only warns if the template
-    content actually changed — version-only bumps are silent.
+    The guide is compared by the template hash embedded in it, so only a
+    changed template warns — version-only bumps are silent. The config
+    reference warns when `saga ai-setup` would change it, so a dlt-saga upgrade
+    or a changed adapter package that alters what is available warns too, and
+    an adapter that merely cannot be imported on this machine does not.
 
     Returns a warning message if stale, or None if up-to-date / not present.
     """
@@ -86,11 +94,49 @@ def check_staleness(project_dir: Path) -> str | None:
             f"saga_ai_context.md is outdated (template changed in v{current_version}). "
             f"Run `saga ai-setup` to update."
         )
+    return _check_config_reference(project_dir)
+
+
+def _check_config_reference(project_dir: Path) -> str | None:
+    """Warn when the config reference is missing or `saga ai-setup` would change it."""
+    reference_file = project_dir / CONFIG_REFERENCE_FILENAME
+    if not reference_file.exists():
+        return (
+            f"{CONFIG_REFERENCE_FILENAME} is missing. Run `saga ai-setup` to "
+            "generate it."
+        )
+    try:
+        existing = reference_file.read_text(encoding="utf-8")
+        current = _render_config_reference(existing)
+    except Exception as exc:
+        logger.debug("Config reference staleness check failed: %s", exc)
+        return None
+    if existing != current:
+        return (
+            f"{CONFIG_REFERENCE_FILENAME} is outdated (the available adapters, "
+            "config keys or commands changed). Run `saga ai-setup` to update."
+        )
     return None
 
 
+def _render_config_reference(existing: str | None = None) -> str:
+    from dlt_saga.utility.config_reference import render_config_reference
+
+    return render_config_reference(existing)
+
+
+def _read_if_present(path: Path) -> str | None:
+    return path.read_text(encoding="utf-8") if path.exists() else None
+
+
+def _write_text(path: Path, content: str) -> None:
+    """Write with LF line endings on every platform, so the file is stable in git."""
+    with open(path, "w", encoding="utf-8", newline="\n") as handle:
+        handle.write(content)
+
+
 def run_ai_setup(project_dir: Path | None = None) -> None:
-    """Generate the AI context file and print setup instructions."""
+    """Generate the AI context files and print setup instructions."""
     import typer
 
     if project_dir is None:
@@ -100,10 +146,17 @@ def run_ai_setup(project_dir: Path | None = None) -> None:
     template = _read_template()
     content = _render_template(template, version)
 
-    output_path = project_dir / AI_CONTEXT_FILENAME
-    output_path.write_text(content, encoding="utf-8")
+    _write_text(project_dir / AI_CONTEXT_FILENAME, content)
+    reference_path = project_dir / CONFIG_REFERENCE_FILENAME
+    _write_text(
+        reference_path, _render_config_reference(_read_if_present(reference_path))
+    )
 
     typer.echo(f"Generated {AI_CONTEXT_FILENAME} (dlt-saga v{version})")
+    typer.echo(
+        f"Generated {CONFIG_REFERENCE_FILENAME} (every adapter, config key and "
+        "command available in this project)"
+    )
     typer.echo("")
     typer.echo("Add this to your AI assistant's context file:")
     typer.echo("")
@@ -111,6 +164,10 @@ def run_ai_setup(project_dir: Path | None = None) -> None:
         "  When working with dlt-saga pipelines, pipeline configs, or the saga CLI,"
     )
     typer.echo("  read ./saga_ai_context.md for framework patterns and guidance.")
+    typer.echo(
+        "  To check whether an adapter, config key or command exists, look it up in"
+    )
+    typer.echo("  ./saga_config_reference.md instead of reading the dlt-saga source.")
     typer.echo("")
     typer.echo("Where to place it depends on your tool:")
     typer.echo(
@@ -122,5 +179,6 @@ def run_ai_setup(project_dir: Path | None = None) -> None:
     typer.echo("  - Windsurf only:       .windsurfrules")
     typer.echo("")
     typer.echo(
-        "Re-run `saga ai-setup` after upgrading dlt-saga to keep the context current."
+        "Re-run `saga ai-setup` after upgrading dlt-saga or adding an adapter to "
+        "keep both files current."
     )

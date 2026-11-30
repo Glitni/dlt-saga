@@ -14,6 +14,8 @@ logger = logging.getLogger(__name__)
 
 
 class FilesystemPipeline(BasePipeline):
+    """Loads files from cloud storage, SFTP, Google Drive or a local folder."""
+
     config_class: ClassVar[Type[FilesystemConfig]] = FilesystemConfig
 
     def __init__(self, config: Dict[str, Any], log_prefix: str = None):

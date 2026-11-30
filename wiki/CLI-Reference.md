@@ -554,15 +554,26 @@ Only real sweeps write a row. `--execution-id` (a single report chained after on
 
 ## saga ai-setup
 
-Generate an AI context file for the current project.
+Generate the AI context files for the current project.
 
-Writes `saga_ai_context.md` to the current directory. This file contains framework patterns, pipeline implementation guidance, and config reference that AI coding assistants (Claude Code, Cursor, Copilot, Windsurf, etc.) can use when helping you build custom pipelines.
+Writes two files to the current directory for AI coding assistants (Claude Code, Cursor, Copilot, Windsurf, etc.):
+
+| File | Contents |
+|------|----------|
+| `saga_ai_context.md` | Framework patterns and pipeline implementation guidance: how to write an adapter, the methods to override, the CLI and the conventions. Shipped with the package. |
+| `saga_config_reference.md` | Every adapter available in this project and every config key each one accepts, with description, default and allowed values. Generated from the installed dlt-saga version and the project's own adapter packages (`packages.yml` and installed packages), so it also covers your adapters. Shared keys are listed once, and an adapter that extends another lists only the keys it adds. It also lists the keys of `saga_project.yml`, `profiles.yml` (per destination type) and `packages.yml`, and every `saga` command with its arguments and options. |
+
+The reference is what an assistant should consult to find out whether something is already supported, instead of reading the dlt-saga source. It holds the same keys as the JSON schemas from `saga generate-schemas`, in a form short enough to read. Commit both files.
+
+The file does not depend on which machine generated it last. An adapter whose module cannot be imported where the command runs (for example because an optional dependency is not installed there) keeps what the existing file says about it, and `saga doctor` does not report the file as outdated because of it. Only when no file has described that adapter yet is it named under the adapter list as not listed, with the import error; running `saga ai-setup` in an environment where it can be imported then fills it in.
 
 Add the following to your AI assistant's context file (location varies by tool):
 
 ```
 When working with dlt-saga pipelines, pipeline configs, or the saga CLI,
 read ./saga_ai_context.md for framework patterns and guidance.
+To check whether an adapter, config key or command exists, look it up in
+./saga_config_reference.md instead of reading the dlt-saga source.
 ```
 
 | Tool | Context file |
@@ -572,7 +583,7 @@ read ./saga_ai_context.md for framework patterns and guidance.
 | GitHub Copilot | `.github/copilot-instructions.md` |
 | Windsurf | `.windsurfrules` |
 
-The generated file is version-stamped. `saga doctor` will warn if it becomes outdated after a package upgrade.
+Re-run it after upgrading dlt-saga or adding an adapter. `saga doctor` warns when either file is outdated: the guide when its template changed, the reference when running `saga ai-setup` would change it (a new, changed or removed adapter or config key), or when it is missing.
 
 ```bash
 saga ai-setup [OPTIONS]

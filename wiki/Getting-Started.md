@@ -98,7 +98,7 @@ If you use an AI coding assistant (Claude Code, Cursor, Copilot, etc.), run:
 saga ai-setup
 ```
 
-This generates `saga_ai_context.md` in your project root with framework patterns and pipeline implementation guidance. Add the one-line instruction it prints to your AI tool's context file — your assistant will then understand dlt-saga's conventions when helping you build custom pipelines.
+This generates two files in your project root: `saga_ai_context.md`, with framework patterns and pipeline implementation guidance, and `saga_config_reference.md`, listing every adapter and config key available in your project. Add the instruction it prints to your AI tool's context file — your assistant will then understand dlt-saga's conventions and can look up what already exists when helping you build custom pipelines.
 
 ---
 

@@ -10,6 +10,22 @@ Consult this file when:
 - Working with the `saga` CLI or understanding framework commands
 - Extending dlt-saga with custom pipeline packages
 
+## Does saga already do this?
+
+Before writing pipeline code, or concluding that something is not supported, look it up in
+`./saga_config_reference.md` (generated beside this file by `saga ai-setup`). It lists every
+adapter available in this project, built-in and from the project's own packages, and every
+config key each one accepts, with its description, default and allowed values. It also lists
+the keys of `saga_project.yml`, `profiles.yml` and `packages.yml`, and every `saga` command
+with its options.
+
+- Search it for the capability (a key name, or a word such as "pagination", "token", "batch").
+- A key that is listed is configured in YAML; no code is needed for it.
+- Do not read the dlt-saga source to find out what exists. Read it only for behaviour the
+  reference and this file do not describe.
+- This file covers what is not a key or an option: how to write an adapter, the methods to
+  override, and the conventions.
+
 ## Architecture overview
 
 dlt-saga is a config-driven data ingestion framework built on [dlt](https://dlthub.com/). It has three layers:
@@ -233,7 +249,10 @@ watermark, re-fetches an `overlap` of recent days, and loads a `[start, end]` wi
 via `incremental_column` + `start_param`/`end_param`. When the window doesn't go in plain query
 params (report body, custom cursor, per-row enrichment), subclass it and override
 `_fetch_window(start, end)`; you keep the window/overlap/backfill/watermark logic. Don't hand-roll
-date-window math in `fetch_data` — that's exactly what this base exists to remove.
+date-window math in `fetch_data` — that's exactly what this base exists to remove. For a long
+first run or backfill, `load_batch_days: N` loads and commits the window N days at a time
+(`_fetch_window` is then called once per batch), so a failure keeps the batches already loaded;
+don't write your own batching or checkpointing for that.
 
 The window logic is transport-agnostic: a custom-client pipeline (a plain `BasePipeline` with its
 own SDK/HTTP/DB client, not `BaseApiPipeline`) gets the same behaviour by mixing in
