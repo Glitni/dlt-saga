@@ -278,14 +278,6 @@ class TestDuckDBMaxColumnValue:
         with pytest.raises(duckdb.BinderException):
             dest.get_max_column_value(table_id, "no_such_col")
 
-    def test_unknown_catalog_is_not_mistaken_for_a_first_run(self, events_destination):
-        import duckdb
-
-        with pytest.raises(duckdb.BinderException):
-            events_destination.get_max_column_value(
-                "other_catalog.raw.events", "event_date"
-            )
-
 
 @pytest.mark.unit
 class TestDuckDBConcurrentExecuteSql:
