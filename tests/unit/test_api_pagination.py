@@ -1247,6 +1247,323 @@ class TestAuthHeaders:
         assert isinstance(cfg.auth_password, SecretStr)
 
 
+_TOKEN_URL = "https://auth.example.org/v1/token"
+
+
+def _token_request_config(request=None, **overrides):
+    cfg = {
+        "base_url": "https://api.example.com",
+        "endpoint": "/data",
+        "auth_type": "token_request",
+        "auth_token_request": {
+            "url": _TOKEN_URL,
+            "body": {"client_id": "my-client"},
+            **(request or {}),
+        },
+    }
+    cfg.update(overrides)
+    return cfg
+
+
+def _token(value="tok-1"):
+    return _response(200, {"access_token": value})
+
+
+@pytest.fixture(autouse=True)
+def _no_shared_tokens():
+    """Tokens are shared process-wide; start every test without any."""
+    from dlt_saga.pipelines.api import base
+
+    base._tokens.clear()
+    yield
+    base._tokens.clear()
+
+
+@pytest.mark.unit
+class TestTokenRequestConfig:
+    def test_mapping_becomes_a_token_request_with_defaults(self):
+        from dlt_saga.pipelines.api.config import TokenRequest
+
+        request = ApiConfig(**_token_request_config()).auth_token_request
+
+        assert isinstance(request, TokenRequest)
+        assert request.body_format == "json"
+        assert request.token_path == "access_token"
+
+    def test_auth_type_requires_the_request(self):
+        cfg = _token_request_config()
+        del cfg["auth_token_request"]
+        with pytest.raises(ValueError, match="requires auth_token_request"):
+            ApiConfig(**cfg)
+
+    def test_request_rejected_for_another_auth_type(self):
+        with pytest.raises(ValueError, match="only applies with auth_type"):
+            ApiConfig(**_token_request_config(auth_type="bearer", auth_token="tok"))
+
+    def test_unknown_key_is_rejected(self):
+        with pytest.raises(ValueError, match=r"unknown key\(s\) \['token_field'\]"):
+            ApiConfig(**_token_request_config({"token_field": "access_token"}))
+
+    @pytest.mark.parametrize("url", ["", "/v1/token", "auth.example.org/token"])
+    def test_url_must_be_absolute(self, url):
+        with pytest.raises(ValueError, match="auth_token_request.url"):
+            ApiConfig(**_token_request_config({"url": url}))
+
+    def test_body_format_must_be_json_or_form(self):
+        with pytest.raises(ValueError, match="body_format must be one of"):
+            ApiConfig(**_token_request_config({"body_format": "xml"}))
+
+    def test_request_must_be_a_mapping(self):
+        with pytest.raises(ValueError, match="must be a mapping"):
+            ApiConfig(**_token_request_config(auth_token_request=_TOKEN_URL))
+
+    def test_date_window_config_accepts_it(self):
+        from dlt_saga.pipelines.api.date_window.config import DateWindowApiConfig
+
+        cfg = DateWindowApiConfig.from_dict(
+            _token_request_config(incremental_column="created_at")
+        )
+
+        assert cfg.auth_token_request.url == _TOKEN_URL
+
+
+@pytest.mark.unit
+class TestTokenRequestAuth:
+    def test_token_is_requested_once_and_sent_as_bearer(self):
+        pipeline = RetryApiPipeline(**_token_request_config())
+        with _transport(_token(), _response(200), _response(200)) as (send, _):
+            pipeline._make_request()
+            pipeline._make_request()
+
+        token_request, first, second = [c.args[0] for c in send.call_args_list]
+        assert token_request.method == "POST"
+        assert token_request.url == _TOKEN_URL
+        assert json.loads(token_request.body) == {"client_id": "my-client"}
+        assert "Authorization" not in token_request.headers
+        assert first.headers["Authorization"] == "Bearer tok-1"
+        assert second.headers["Authorization"] == "Bearer tok-1"
+
+    def test_form_body_is_form_encoded(self):
+        pipeline = RetryApiPipeline(
+            **_token_request_config(
+                {"body": {"grant_type": "client_credentials"}, "body_format": "form"}
+            )
+        )
+        with _transport(_token(), _response(200)) as (send, _):
+            pipeline._make_request()
+
+        token_request = send.call_args_list[0].args[0]
+        assert token_request.body == "grant_type=client_credentials"
+        assert (
+            token_request.headers["Content-Type"] == "application/x-www-form-urlencoded"
+        )
+
+    def test_custom_header_carries_the_token_as_is(self):
+        pipeline = RetryApiPipeline(**_token_request_config(auth_header_name="X-Token"))
+        with _transport(_token(), _response(200)) as (send, _):
+            pipeline._make_request()
+
+        data_request = send.call_args_list[1].args[0]
+        assert data_request.headers["X-Token"] == "tok-1"
+        assert "Authorization" not in data_request.headers
+
+    def test_token_is_read_from_a_nested_path(self):
+        pipeline = RetryApiPipeline(
+            **_token_request_config({"token_path": "data.token"})
+        )
+        nested = _response(200, {"data": {"token": "tok-nested"}})
+        with _transport(nested, _response(200)) as (send, _):
+            pipeline._make_request()
+
+        assert send.call_args.args[0].headers["Authorization"] == "Bearer tok-nested"
+
+    def test_secret_uris_in_body_and_headers_are_resolved(self, monkeypatch):
+        monkeypatch.setenv("SAGA_TEST_CLIENT_SECRET", "s3cr3t-body-value")
+        monkeypatch.setenv("SAGA_TEST_API_KEY", "s3cr3t-header-value")
+        pipeline = RetryApiPipeline(
+            **_token_request_config(
+                {
+                    "body": {
+                        "client_id": "my-client",
+                        "secret": "env_secret::SAGA_TEST_CLIENT_SECRET",
+                    },
+                    "headers": {"X-Api-Key": "env_secret::SAGA_TEST_API_KEY"},
+                }
+            )
+        )
+        with _transport(_token(), _response(200)) as (send, _):
+            pipeline._make_request()
+
+        token_request = send.call_args_list[0].args[0]
+        assert json.loads(token_request.body)["secret"] == "s3cr3t-body-value"
+        assert token_request.headers["X-Api-Key"] == "s3cr3t-header-value"
+        # The config keeps the reference, so nothing resolved reaches a stored plan.
+        stored = pipeline.api_config.auth_token_request
+        assert stored.body["secret"] == "env_secret::SAGA_TEST_CLIENT_SECRET"
+
+    def test_token_is_masked_in_log_output(self):
+        pipeline = RetryApiPipeline(**_token_request_config())
+        with _transport(_token("tok-to-mask-1234"), _response(200)):
+            pipeline._make_request()
+
+        assert "tok-to-mask-1234" not in redaction.redact("sent tok-to-mask-1234")
+
+    def test_401_requests_a_new_token_and_repeats_the_request(self):
+        pipeline = RetryApiPipeline(**_token_request_config())
+        expired = _response(401, content=b"token expired")
+        ok = _response(200, {"data": [{"id": 1}]})
+        with _transport(_token("tok-1"), expired, _token("tok-2"), ok) as (send, _):
+            result = pipeline._make_request()
+
+        assert result == {"data": [{"id": 1}]}
+        sent = [c.args[0] for c in send.call_args_list]
+        assert [r.url for r in sent] == [
+            _TOKEN_URL,
+            "https://api.example.com/data",
+            _TOKEN_URL,
+            "https://api.example.com/data",
+        ]
+        assert sent[1].headers["Authorization"] == "Bearer tok-1"
+        assert sent[3].headers["Authorization"] == "Bearer tok-2"
+
+    def test_second_401_raises(self):
+        pipeline = RetryApiPipeline(**_token_request_config())
+        denied = _response(401, content=b"denied")
+        with _transport(_token("tok-1"), denied, _token("tok-2"), denied) as (send, _):
+            with pytest.raises(ApiRequestError) as exc_info:
+                pipeline._make_request()
+
+        assert exc_info.value.status_code == 401
+        assert send.call_count == 4
+
+    def test_401_with_a_static_credential_is_not_repeated(self):
+        pipeline = RetryApiPipeline(auth_type="bearer", auth_token="tok")
+        with _transport(_response(401, content=b"denied")) as (send, _):
+            with pytest.raises(ApiRequestError):
+                pipeline._make_request()
+
+        assert send.call_count == 1
+
+    def test_failed_token_request_names_keys_not_values(self, monkeypatch):
+        monkeypatch.setenv("SAGA_TEST_CLIENT_SECRET", "s3cr3t-body-value")
+        pipeline = RetryApiPipeline(
+            **_token_request_config(
+                {
+                    "body": {"secret": "env_secret::SAGA_TEST_CLIENT_SECRET"},
+                    "headers": {"X-Api-Key": "key-value"},
+                }
+            )
+        )
+        with _transport(_response(401, content=b"bad credentials")) as (send, _):
+            with pytest.raises(ApiRequestError) as exc_info:
+                pipeline._make_request()
+
+        message = str(exc_info.value)
+        assert f"Token request to {_TOKEN_URL} failed" in message
+        assert "body keys: ['secret']" in message
+        assert "header keys: ['X-Api-Key']" in message
+        assert "s3cr3t-body-value" not in message
+        assert "key-value" not in message
+        assert exc_info.value.status_code == 401
+        assert send.call_count == 1  # a rejected token request is not repeated
+
+    def test_response_without_the_token_names_its_keys(self):
+        pipeline = RetryApiPipeline(**_token_request_config())
+        with _transport(_response(200, {"token": "elsewhere", "expires_in": 60})):
+            with pytest.raises(ApiRequestError) as exc_info:
+                pipeline._make_request()
+
+        message = str(exc_info.value)
+        assert "no token at 'access_token'" in message
+        assert "['expires_in', 'token']" in message
+        assert "elsewhere" not in message
+
+    def test_bare_string_response_is_the_token(self):
+        pipeline = RetryApiPipeline(**_token_request_config())
+        with _transport(_response(200, content=b'"tok-bare"'), _response(200)) as (
+            send,
+            _,
+        ):
+            pipeline._make_request()
+
+        assert send.call_args.args[0].headers["Authorization"] == "Bearer tok-bare"
+
+    def test_pipelines_with_the_same_token_request_share_one_token(self):
+        first = RetryApiPipeline(**_token_request_config())
+        second = RetryApiPipeline(**_token_request_config(endpoint="/other"))
+        with _transport(_token(), _response(200), _response(200)) as (send, _):
+            first._make_request()
+            second._make_request()
+
+        sent = [c.args[0] for c in send.call_args_list]
+        assert [r.url for r in sent].count(_TOKEN_URL) == 1
+        assert sent[2].headers["Authorization"] == "Bearer tok-1"
+
+    def test_a_different_token_request_gets_its_own_token(self):
+        first = RetryApiPipeline(**_token_request_config())
+        second = RetryApiPipeline(
+            **_token_request_config({"body": {"client_id": "other-client"}})
+        )
+        with _transport(
+            _token("tok-1"), _response(200), _token("tok-other"), _response(200)
+        ) as (send, _):
+            first._make_request()
+            second._make_request()
+
+        assert send.call_args.args[0].headers["Authorization"] == "Bearer tok-other"
+
+    def test_rejected_token_already_renewed_elsewhere_is_not_requested_again(self):
+        first = RetryApiPipeline(**_token_request_config())
+        second = RetryApiPipeline(**_token_request_config())
+        expired = _response(401, content=b"token expired")
+        with _transport(_token("tok-1"), expired, _token("tok-2"), _response(200)) as (
+            send,
+            _,
+        ):
+            assert second._access_token() == "tok-1"
+            first._make_request()  # rejected, renewed to tok-2
+            # second's request with tok-1 is rejected too
+            assert second._refresh_auth()
+            assert second._access_token() == "tok-2"
+
+        assert send.call_count == 4  # no third token request
+
+    def test_same_token_handed_out_again_is_requested_once_per_401(self):
+        pipeline = RetryApiPipeline(**_token_request_config())
+        with _transport(
+            _token("tok-1"),
+            _response(401),
+            _token("tok-1"),
+            _response(200),
+            _response(200),
+        ) as (send, _):
+            pipeline._make_request()
+            pipeline._make_request()
+
+        assert [c.args[0].url for c in send.call_args_list].count(_TOKEN_URL) == 2
+
+    def test_non_json_token_response_raises(self):
+        pipeline = RetryApiPipeline(**_token_request_config())
+        with _transport(_response(200, content=b"<html>login</html>")):
+            with pytest.raises(ApiRequestError, match="did not return JSON"):
+                pipeline._make_request()
+
+    def test_adapter_refresh_hook_repeats_a_401(self):
+        class SelfAuthenticating(RetryApiPipeline):
+            refreshed = 0
+
+            def _refresh_auth(self):
+                self.refreshed += 1
+                return True
+
+        pipeline = SelfAuthenticating()
+        with _transport(_response(401), _response(200, {"data": []})) as (send, _):
+            pipeline._make_request()
+
+        assert pipeline.refreshed == 1
+        assert send.call_count == 2
+
+
 def _query_auth_config(**overrides):
     cfg = {
         "base_url": "https://api.example.com",

@@ -1,10 +1,100 @@
 """Configuration for API pipelines."""
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, fields
 from typing import Any, Dict, Optional
 
 from dlt_saga.pipelines.base_config import BaseConfig
 from dlt_saga.utility.secrets.secret_str import SecretStr, coerce_secret
+
+_TOKEN_REQUEST_BODY_FORMATS = ("json", "form")
+
+
+@dataclass
+class TokenRequest:
+    """The request that obtains the access token for ``auth_type: token_request``.
+
+    Sent as a POST before the first data request. String values in ``body`` and
+    ``headers`` may be secret URIs; they are resolved when the request is sent.
+    """
+
+    url: str = field(
+        default="",
+        metadata={
+            "description": "Absolute URL of the token endpoint",
+            "format": "uri",
+            "required": True,
+        },
+    )
+    body: Optional[Dict[str, Any]] = field(
+        default=None,
+        metadata={
+            "description": "Request body, sent in the encoding set by body_format. "
+            "String values may be secret URIs "
+            "(e.g. 'googlesecretmanager::<project>::<name>', 'env_secret::<VAR>')."
+        },
+    )
+    body_format: str = field(
+        default="json",
+        metadata={
+            "description": "How body is encoded: 'json' (default) or 'form' "
+            "(application/x-www-form-urlencoded)",
+            "enum": list(_TOKEN_REQUEST_BODY_FORMATS),
+        },
+    )
+    headers: Optional[Dict[str, str]] = field(
+        default=None,
+        metadata={
+            "description": "Headers sent with the token request. Values may be "
+            "secret URIs."
+        },
+    )
+    token_path: str = field(
+        default="access_token",
+        metadata={
+            "description": "Dot path to the token in the JSON response "
+            "(e.g. 'access_token', 'data.token'). Not used when the response is "
+            "the token itself (a bare JSON string)."
+        },
+    )
+
+    @classmethod
+    def from_value(cls, value: Any) -> "TokenRequest":
+        """Build a token request from its config mapping."""
+        if isinstance(value, cls):
+            return value
+        if not isinstance(value, dict):
+            raise ValueError(
+                "auth_token_request must be a mapping with at least 'url', "
+                f"got {type(value).__name__}"
+            )
+        known = [f.name for f in fields(cls)]
+        unknown = sorted(set(value) - set(known))
+        if unknown:
+            raise ValueError(
+                f"auth_token_request has unknown key(s) {unknown}; valid keys: {known}"
+            )
+        return cls(**value)
+
+    def __post_init__(self):
+        """Validate the token request."""
+        if not isinstance(self.url, str) or not self.url.startswith(
+            ("http://", "https://")
+        ):
+            raise ValueError(
+                "auth_token_request.url is required and must start with http:// "
+                f"or https://, got '{self.url}'"
+            )
+        if self.body is not None and not isinstance(self.body, dict):
+            raise ValueError("auth_token_request.body must be a mapping")
+        if self.body_format not in _TOKEN_REQUEST_BODY_FORMATS:
+            raise ValueError(
+                "auth_token_request.body_format must be one of "
+                f"{_TOKEN_REQUEST_BODY_FORMATS}, got '{self.body_format}'"
+            )
+        if self.headers is not None and not isinstance(self.headers, dict):
+            raise ValueError("auth_token_request.headers must be a mapping")
+        if not isinstance(self.token_path, str) or not self.token_path:
+            raise ValueError("auth_token_request.token_path must be a non-empty string")
 
 
 @dataclass
@@ -64,17 +154,29 @@ class ApiConfig(BaseConfig):
         default="none",
         metadata={
             "description": "Authentication type",
-            "enum": ["none", "api_key", "bearer", "basic"],
+            "enum": ["none", "api_key", "bearer", "basic", "token_request"],
         },
     )
     auth_token: Optional[SecretStr] = field(
         default=None,
         metadata={"description": "API token or bearer token"},
     )
+    auth_token_request: Optional[TokenRequest] = field(
+        default=None,
+        metadata={
+            "description": "The request that returns an access token "
+            "(auth_type: token_request). The token is requested before the first "
+            "data request, sent as 'Authorization: Bearer <token>' (or in "
+            "auth_header_name when set), and requested again when the API "
+            "answers 401."
+        },
+    )
     auth_header_name: Optional[str] = field(
         default=None,
         metadata={
-            "description": "Custom header name for authentication (default: Authorization for bearer, X-API-Key for api_key)"
+            "description": "Custom header name for authentication (default: "
+            "X-API-Key for api_key). With token_request, the header that carries "
+            "the token as-is instead of 'Authorization: Bearer <token>'."
         },
     )
     auth_location: str = field(
@@ -225,7 +327,23 @@ class ApiConfig(BaseConfig):
                 "auth_type 'basic' requires both auth_username and auth_password"
             )
 
+        self._normalize_token_request()
         self._validate_auth_location()
+
+    def _normalize_token_request(self) -> None:
+        """Build and validate ``auth_token_request`` for ``auth_type: token_request``."""
+        if self.auth_type == "token_request":
+            if self.auth_token_request is None:
+                raise ValueError(
+                    "auth_type 'token_request' requires auth_token_request "
+                    "(the request that returns the token, at least its url)"
+                )
+            self.auth_token_request = TokenRequest.from_value(self.auth_token_request)
+        elif self.auth_token_request is not None:
+            raise ValueError(
+                "auth_token_request only applies with auth_type 'token_request' "
+                f"(got '{self.auth_type}')"
+            )
 
     def _validate_auth_location(self) -> None:
         """Validate api_key placement (header vs. query parameter)."""

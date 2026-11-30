@@ -455,8 +455,9 @@ The cap coordinates pipelines within one saga process. Two separate runs (overla
 |-------|------|-------------|
 | `base_url` | string | API base URL |
 | `endpoint` | string | API endpoint path |
-| `auth_type` | string | Authentication type (`bearer`, `basic`, etc.) |
+| `auth_type` | string | Authentication type (`api_key`, `bearer`, `basic`, `token_request`) |
 | `auth_token` | string | Token or secret reference |
+| `auth_token_request` | object | The request that returns an access token (`auth_type: token_request`): `url`, `body`, `body_format`, `headers`, `token_path`. See [Pipeline Types](Pipeline-Types#token-request-login-step) |
 | `auth_location` | string | Where an `api_key` is sent: `header` (default) or `query` |
 | `auth_param_name` | string | Query parameter for the key (required with `auth_location: query`) |
 

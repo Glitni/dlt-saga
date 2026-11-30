@@ -277,16 +277,11 @@ than plain config.
 **Requests beyond the configured call.** `_make_request` sends the one request the
 config describes (`method`, `body`, `query_params`) and parses JSON. APIs that need
 more per run — create a report then poll and download it, page through a POST body,
-fetch an OAuth2 token from another host, or return CSV — use `_send_request(method,
-url, **kwargs)`, the same transport without the config defaults. `kwargs` go to
-`requests` unchanged (`params`, `json`, `data`, `headers`, `stream`, ...), and it
-returns the `requests.Response`:
+or return CSV — use `_send_request(method, url, **kwargs)`, the same transport
+without the config defaults. `kwargs` go to `requests` unchanged (`params`, `json`,
+`data`, `headers`, `stream`, ...), and it returns the `requests.Response`:
 
 ```python
-token = self._send_request(
-    "POST", token_url, data={"grant_type": "client_credentials", ...}
-).json()["access_token"]
-
 report_id = self._send_request(
     "POST", create_url, json=report_spec, headers=self._get_auth_headers()
 ).json()["id"]
@@ -301,6 +296,16 @@ Authentication is never added implicitly: pass `headers=self._get_auth_headers()
 should carry it, so credentials only reach the hosts you send them to. Decode
 non-JSON bodies from `response.content` explicitly — `response.text` falls back
 to ISO-8859-1 when the server sends no charset.
+
+Fetching a token first (a login endpoint, OAuth2 client credentials) needs no
+code: configure `auth_type: token_request` (see
+[Pipeline Types](Pipeline-Types#token-request-login-step)) and
+`_get_auth_headers()` returns the fetched token. `_make_request` renews the token
+and repeats the request once after a `401`; a `_send_request` call does not, so
+an adapter that needs that catches `ApiRequestError` with `status_code == 401`,
+calls `self._refresh_auth()` and sends again. An adapter with its own
+token-fetching code overrides `_refresh_auth()` to discard its token and return
+`True`, and gets the same repeat from `_make_request`.
 
 Both methods retry HTTP 429 and 5xx, timeouts, connection errors and incomplete
 responses up to `max_retries` times, for every HTTP method, honouring a server's
