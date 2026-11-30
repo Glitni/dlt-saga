@@ -4,6 +4,7 @@ from unittest.mock import patch
 
 from dlt_saga.ai_setup_command import (
     AI_CONTEXT_FILENAME,
+    CONFIG_REFERENCE_FILENAME,
     _get_generated_hash,
     _render_template,
     _template_hash,
@@ -163,3 +164,68 @@ class TestRunAiSetup:
         """Freshly generated file should not be stale."""
         run_ai_setup(project_dir=tmp_path)
         assert check_staleness(tmp_path) is None
+
+
+# ---------------------------------------------------------------------------
+# Config reference
+# ---------------------------------------------------------------------------
+
+
+class TestConfigReferenceFile:
+    def test_generated_beside_the_guide(self, tmp_path):
+        run_ai_setup(project_dir=tmp_path)
+
+        content = (tmp_path / CONFIG_REFERENCE_FILENAME).read_text(encoding="utf-8")
+
+        assert content.startswith("# dlt-saga config reference")
+        assert "## `dlt_saga.api`" in content
+
+    def test_both_files_use_lf_line_endings(self, tmp_path):
+        run_ai_setup(project_dir=tmp_path)
+
+        for name in (AI_CONTEXT_FILENAME, CONFIG_REFERENCE_FILENAME):
+            assert b"\r\n" not in (tmp_path / name).read_bytes(), name
+
+    def test_guide_points_at_the_reference(self, tmp_path):
+        run_ai_setup(project_dir=tmp_path)
+
+        guide = (tmp_path / AI_CONTEXT_FILENAME).read_text(encoding="utf-8")
+
+        assert CONFIG_REFERENCE_FILENAME in guide
+
+    def test_missing_reference_is_reported(self, tmp_path):
+        run_ai_setup(project_dir=tmp_path)
+        (tmp_path / CONFIG_REFERENCE_FILENAME).unlink()
+
+        warning = check_staleness(tmp_path)
+
+        assert warning is not None
+        assert CONFIG_REFERENCE_FILENAME in warning
+        assert "saga ai-setup" in warning
+
+    def test_reference_that_no_longer_matches_is_reported(self, tmp_path):
+        run_ai_setup(project_dir=tmp_path)
+        with patch(
+            "dlt_saga.ai_setup_command._render_config_reference",
+            return_value="# dlt-saga config reference\n\n## `local.api.new_source`\n",
+        ):
+            warning = check_staleness(tmp_path)
+
+        assert warning is not None
+        assert "outdated" in warning
+        assert CONFIG_REFERENCE_FILENAME in warning
+
+    def test_reference_checked_out_with_crlf_is_not_reported(self, tmp_path):
+        run_ai_setup(project_dir=tmp_path)
+        reference = tmp_path / CONFIG_REFERENCE_FILENAME
+        reference.write_bytes(reference.read_bytes().replace(b"\n", b"\r\n"))
+
+        assert check_staleness(tmp_path) is None
+
+    def test_reference_that_cannot_be_rendered_is_not_reported(self, tmp_path):
+        run_ai_setup(project_dir=tmp_path)
+        with patch(
+            "dlt_saga.ai_setup_command._render_config_reference",
+            side_effect=ImportError("adapter package not importable"),
+        ):
+            assert check_staleness(tmp_path) is None
