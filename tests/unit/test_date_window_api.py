@@ -426,3 +426,174 @@ class TestFetchWindowOverride:
         assert p.seen_window == (date(2024, 3, 1), date(2024, 3, 5))
         resource, _desc = resources[0]
         assert list(resource) == [{"start": "2024-03-01", "end": "2024-03-05"}]
+
+
+# ---------------------------------------------------------------------------
+# Load batches (load_batch_days)
+# ---------------------------------------------------------------------------
+
+
+def _target(write_disposition="merge", min_rows=None):
+    from types import SimpleNamespace
+
+    return SimpleNamespace(
+        config=SimpleNamespace(write_disposition=write_disposition, min_rows=min_rows)
+    )
+
+
+def _batched_pipeline(cls=FakeDateWindowPipeline, target=None, **cfg):
+    settings = {
+        "start_value_override": "2024-03-01",
+        "end_value_override": "2024-03-07",
+        "start_param": "from",
+        "end_param": "to",
+        "load_batch_days": 3,
+    }
+    settings.update(cfg)
+    responses = settings.pop("responses", None)
+    pipeline = cls(_base_cfg(**settings), responses=responses)
+    pipeline.target_writer = target or _target()
+    return pipeline
+
+
+@pytest.mark.unit
+class TestLoadBatchesConfig:
+    def test_unset_by_default(self):
+        assert DateWindowApiConfig(**_base_cfg()).load_batch_days is None
+
+    @pytest.mark.parametrize("value", [0, -5])
+    def test_must_be_positive(self, value):
+        with pytest.raises(ValueError, match="load_batch_days must be >= 1"):
+            DateWindowApiConfig(**_base_cfg(load_batch_days=value))
+
+
+@pytest.mark.unit
+class TestLoadBatches:
+    def test_unset_is_one_batch(self):
+        p = FakeDateWindowPipeline(_base_cfg())
+        window = (date(2024, 3, 1), date(2024, 3, 31))
+        assert p.load_batches(*window) == [window]
+
+    def test_window_is_split_oldest_first_with_a_shorter_last_batch(self):
+        p = _batched_pipeline()
+        assert p.load_batches(date(2024, 3, 1), date(2024, 3, 7)) == [
+            (date(2024, 3, 1), date(2024, 3, 3)),
+            (date(2024, 3, 4), date(2024, 3, 6)),
+            (date(2024, 3, 7), date(2024, 3, 7)),
+        ]
+
+    def test_window_that_divides_evenly(self):
+        p = _batched_pipeline()
+        assert p.load_batches(date(2024, 3, 1), date(2024, 3, 6)) == [
+            (date(2024, 3, 1), date(2024, 3, 3)),
+            (date(2024, 3, 4), date(2024, 3, 6)),
+        ]
+
+    def test_window_shorter_than_a_batch_is_one_batch(self):
+        p = _batched_pipeline()
+        window = (date(2024, 3, 1), date(2024, 3, 2))
+        assert p.load_batches(*window) == [window]
+
+    @pytest.mark.parametrize("disposition", ["replace", "replace+historize"])
+    def test_replace_is_rejected(self, disposition):
+        p = _batched_pipeline(target=_target(write_disposition=disposition))
+        with pytest.raises(ValueError, match="write_disposition replace"):
+            p.load_batches(date(2024, 3, 1), date(2024, 3, 7))
+
+    def test_min_rows_is_rejected(self):
+        p = _batched_pipeline(target=_target(min_rows=1))
+        with pytest.raises(ValueError, match="together with min_rows"):
+            p.load_batches(date(2024, 3, 1), date(2024, 3, 7))
+
+    def test_rejections_do_not_apply_without_load_batch_days(self):
+        p = FakeDateWindowPipeline(_base_cfg())
+        p.target_writer = _target(write_disposition="replace", min_rows=1)
+        window = (date(2024, 3, 1), date(2024, 3, 7))
+        assert p.load_batches(*window) == [window]
+
+
+@pytest.mark.unit
+class TestBatchedExtract:
+    def test_one_resource_per_batch_with_its_own_window(self):
+        p = _batched_pipeline(responses=[[{"id": 1}], [{"id": 2}], [{"id": 3}]])
+
+        rows = [list(resource) for resource, _desc in p.extract_data()]
+
+        assert rows == [[{"id": 1}], [{"id": 2}], [{"id": 3}]]
+        assert p._calls == [
+            {"from": "2024-03-01", "to": "2024-03-03"},
+            {"from": "2024-03-04", "to": "2024-03-06"},
+            {"from": "2024-03-07", "to": "2024-03-07"},
+        ]
+
+    def test_a_batch_is_fetched_only_after_the_one_before_it_is_consumed(self):
+        class ReportPipeline(FakeDateWindowPipeline):
+            fetched = None
+
+            def _fetch_window(self, start, end):
+                self.fetched = (self.fetched or []) + [(start, end)]
+                return [{"start": start.isoformat()}]
+
+        p = _batched_pipeline(cls=ReportPipeline)
+        pairs = iter(p.extract_data())
+
+        first, _desc = next(pairs)
+        assert p.fetched == [(date(2024, 3, 1), date(2024, 3, 3))]
+        assert list(first) == [{"start": "2024-03-01"}]
+        assert len(p.fetched) == 1  # the next batch waits to be asked for
+
+        next(pairs)
+        assert p.fetched[1] == (date(2024, 3, 4), date(2024, 3, 6))
+
+    def test_composes_with_per_period_requests(self):
+        p = _batched_pipeline(
+            end_value_override="2024-03-04",
+            start_param="date",
+            end_param=None,
+            per_period_requests=True,
+            responses=[[{"id": n}] for n in range(1, 5)],
+        )
+
+        rows = [list(resource) for resource, _desc in p.extract_data()]
+
+        assert [len(batch) for batch in rows] == [3, 1]
+        assert [c["date"] for c in p._calls] == [
+            "2024-03-01",
+            "2024-03-02",
+            "2024-03-03",
+            "2024-03-04",
+        ]
+
+    def test_window_within_one_batch_stays_a_single_eager_resource(self):
+        p = _batched_pipeline(end_value_override="2024-03-02", responses=[[{"id": 1}]])
+
+        resources = p.extract_data()
+
+        assert len(resources) == 1
+        assert list(resources[0][0]) == [{"id": 1}]
+
+    def test_misconfigured_batching_fails_before_any_request(self):
+        p = _batched_pipeline(target=_target(write_disposition="replace"))
+        with pytest.raises(ValueError, match="write_disposition replace"):
+            p.extract_data()
+        assert p._calls == []
+
+    def test_each_batch_is_logged_when_started_and_when_committed(self, caplog):
+        p = _batched_pipeline(
+            end_value_override="2024-03-06", responses=[[{"id": 1}], [{"id": 2}]]
+        )
+
+        with caplog.at_level(logging.INFO, logger="test"):
+            pairs = iter(p.extract_data())
+            list(next(pairs)[0])
+            committed_early = [m for m in caplog.messages if "committed" in m]
+            list(next(pairs)[0])
+            assert next(pairs, None) is None
+
+        assert committed_early == []
+        assert [m for m in caplog.messages if "Load batch" in m] == [
+            "Load batch 1/2: 2024-03-01 -> 2024-03-03",
+            "Load batch 1/2 committed: 2024-03-01 -> 2024-03-03",
+            "Load batch 2/2: 2024-03-04 -> 2024-03-06",
+            "Load batch 2/2 committed: 2024-03-04 -> 2024-03-06",
+        ]

@@ -1,7 +1,7 @@
 import logging
 import os
 from datetime import datetime, timezone
-from typing import Any, ClassVar, Dict, List, Optional, Tuple, Type
+from typing import Any, ClassVar, Dict, Iterable, List, Optional, Tuple, Type
 
 import dlt
 
@@ -1059,6 +1059,11 @@ class BasePipeline:
                 record.pop(col, None)
         return record
 
-    def extract_data(self) -> List[Tuple[Any, str]]:
-        """Extract data - to be implemented by child classes"""
+    def extract_data(self) -> Iterable[Tuple[Any, str]]:
+        """Return the ``(resource, description)`` pairs to load.
+
+        Implemented by child classes. ``run`` loads each pair before asking for
+        the next, so a generator can fetch a later one after the earlier ones
+        are committed.
+        """
         raise NotImplementedError("Subclasses must implement extract_data method")
