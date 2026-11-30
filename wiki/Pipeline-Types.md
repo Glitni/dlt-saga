@@ -40,6 +40,7 @@ plain value or a secret URI (`googlesecretmanager::…`, `azurekeyvault::…`,
 | `api_key` | `auth_token`, optional `auth_header_name` (default `X-API-Key`) | `<header_name>: <token>` (or `?<auth_param_name>=<token>` with `auth_location: query`) |
 | `bearer` | `auth_token` | `Authorization: Bearer <token>` |
 | `basic` | `auth_username`, `auth_password` | `Authorization: Basic <base64(user:pass)>` |
+| `token_request` | `auth_token_request`, optional `auth_header_name` | `Authorization: Bearer <token>`, or `<header_name>: <token>` (the token is fetched first, see below) |
 
 ```yaml
 # HTTP Basic authentication
@@ -68,9 +69,72 @@ as-is. Because a query-string key is part of the request URL, it is masked in
 log output in both raw and URL-encoded form. Keep the key out of `query_params`
 itself — a `{{ env_var() }}` there renders the key into the execution plan.
 
+#### Token request (login step)
+
+For APIs where a token has to be fetched before the data requests (a login
+endpoint, or OAuth2 client credentials), set `auth_type: token_request` and
+describe the request that returns the token:
+
+```yaml
+auth_type: "token_request"
+auth_token_request:
+  url: "https://api.example.com/v1/auth"    # absolute URL of the token endpoint
+  body:
+    client_id: "my-client"
+    secret: "azurekeyvault::https://my-vault.vault.azure.net::client-secret"
+  body_format: "json"                       # json (default) | form
+  headers:                                  # optional
+    X-Api-Key: "env_secret::EXAMPLE_API_KEY"
+  token_path: "access_token"                # dot path in the JSON response (default)
+auth_header_name: "X-Token"                 # optional; default is Authorization: Bearer <token>
+```
+
+| Key | Default | Description |
+|-----|---------|-------------|
+| `url` | required | Absolute URL of the token endpoint. Sent as a `POST`. |
+| `body` | none | The request body. String values may be secret URIs, also in nested values. |
+| `body_format` | `json` | `json` sends the body as JSON, `form` as `application/x-www-form-urlencoded`. |
+| `headers` | none | Headers for the token request. Values may be secret URIs. |
+| `token_path` | `access_token` | Dot path to the token in the JSON response, e.g. `data.token`. Not used when the response is the token itself (a bare JSON string). |
+
+OAuth2 client credentials is the same block with a form body:
+
+```yaml
+auth_type: "token_request"
+auth_token_request:
+  url: "https://login.example.com/oauth/token"
+  body_format: "form"
+  body:
+    grant_type: "client_credentials"
+    client_id: "my-client"
+    client_secret: "googlesecretmanager::project::client-secret"
+```
+
+- The token is requested on the first data request and reused for the rest of
+  the run. The token request gets the same retries as any other request.
+- Pipelines running in the same process with the same `auth_token_request`
+  share one token, so a group of pipelines against one source authenticates
+  once. Set the block once for the source through folder defaults in
+  `saga_project.yml`; blocks that differ in any key get separate tokens.
+- When the API answers `401`, a new token is requested and that request is
+  repeated once, so a token that expires partway through a paginated run is
+  renewed. A second `401` fails the run. If another pipeline has already
+  renewed the shared token, it is reused instead of requested again.
+- Secret URIs are resolved when the token request is sent, and the token itself
+  is masked in log output.
+- If the token request fails, or its response has no token at `token_path`, the
+  error names the keys that were sent or received, never their values.
+- With `auth_header_name` the token is sent as-is in that header, without the
+  `Bearer` prefix.
+
+Not covered: a token sent as a query parameter, and token endpoints that take
+the client id and secret as an HTTP Basic header.
+
 For auth schemes not covered here, override `_get_auth_headers()` (or
 `_get_auth_params()` for query-string credentials) in a custom adapter (see
-[Plugin Development](Plugin-Development)).
+[Plugin Development](Plugin-Development)). An adapter that fetches its own token
+can also override `_refresh_auth()` to discard it and return `True`: the
+configured request is then repeated once after a `401`.
 
 ### With pagination
 

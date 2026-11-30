@@ -1,8 +1,11 @@
 """Base pipeline for REST API sources."""
 
+import json
 import logging
+import threading
 import time
 from base64 import b64encode
+from dataclasses import asdict
 from typing import (
     TYPE_CHECKING,
     Any,
@@ -26,7 +29,7 @@ import requests
 from dlt.sources.helpers.requests import Client
 from requests.exceptions import ChunkedEncodingError
 
-from dlt_saga.pipelines.api.config import ApiConfig
+from dlt_saga.pipelines.api.config import ApiConfig, TokenRequest
 from dlt_saga.pipelines.base_pipeline import BasePipeline
 from dlt_saga.pipelines.watermark import read_destination_watermark
 from dlt_saga.utility.http_errors import response_body_snippet
@@ -40,6 +43,18 @@ _RETRY_STATUSES = frozenset({429, *range(500, 600)})
 _RETRY_EXCEPTIONS = (requests.Timeout, requests.ConnectionError, ChunkedEncodingError)
 # Upper bound on one wait, including a server's Retry-After.
 _MAX_RETRY_DELAY_SECONDS = 300
+
+# Tokens fetched for ``auth_type: token_request``, keyed by the configured token
+# request (secret references, not resolved values).
+_tokens: Dict[str, str] = {}
+_token_locks: Dict[str, threading.Lock] = {}
+_token_locks_guard = threading.Lock()
+
+
+def _token_lock(key: str) -> threading.Lock:
+    """Return the lock serialising token requests for one configured request."""
+    with _token_locks_guard:
+        return _token_locks.setdefault(key, threading.Lock())
 
 
 class ApiRequestError(ValueError):
@@ -148,7 +163,112 @@ class BaseApiPipeline(BasePipeline):
             credentials = b64encode(f"{username}:{password}".encode()).decode("ascii")
             headers["Authorization"] = f"Basic {credentials}"
 
+        elif self.api_config.auth_type == "token_request":
+            token = self._access_token()
+            if self.api_config.auth_header_name:
+                headers[self.api_config.auth_header_name] = token
+            else:
+                headers["Authorization"] = f"Bearer {token}"
+
         return headers
+
+    def _access_token(self) -> str:
+        """Return the token for ``auth_type: token_request``, requested on first use.
+
+        The token is shared by every pipeline in the process configured with the
+        same token request, so pipelines running in parallel authenticate once.
+        After a 401 a new one is requested only while the shared token is still
+        the rejected one; otherwise another pipeline has already renewed it.
+        """
+        request = self.api_config.auth_token_request
+        if request is None:
+            raise ValueError("auth_type 'token_request' requires auth_token_request")
+
+        key = json.dumps(asdict(request), sort_keys=True, default=str)
+        rejected = getattr(self, "_rejected_token", None)
+        # Held through the request, so concurrent pipelines wait for one answer.
+        with _token_lock(key):
+            token = _tokens.get(key)
+            if token is None or token == rejected:
+                token = self._request_token(request)
+                _tokens[key] = token
+        # Consumed: an API that hands the same token out again must not be asked
+        # for a new one on every request.
+        self._rejected_token = None
+        self._sent_token = token
+        return token
+
+    def _request_token(self, request: TokenRequest) -> str:
+        """Send the token request and return the token from its response.
+
+        Raises:
+            ApiRequestError: If the request fails or the response carries no
+                token. The message names the keys that were sent and received,
+                never their values.
+        """
+        from dlt_saga.utility.secrets import register_secret
+        from dlt_saga.utility.secrets.resolver import SecretResolver
+
+        kwargs: Dict[str, Any] = {}
+        if request.headers:
+            kwargs["headers"] = SecretResolver.resolve_dict(request.headers)
+        if request.body is not None:
+            encoding = "json" if request.body_format == "json" else "data"
+            kwargs[encoding] = SecretResolver.resolve_dict(request.body)
+
+        self.logger.debug(f"Requesting access token: POST {request.url}")
+        try:
+            response = self._send_request("POST", request.url, **kwargs)
+        except ApiRequestError as error:
+            raise ApiRequestError(
+                f"Token request to {request.url} failed (body keys: "
+                f"{sorted(request.body or {})}, header keys: "
+                f"{sorted(request.headers or {})}): {error}",
+                status_code=error.status_code,
+                url=error.url,
+                response_text=error.response_text,
+            ) from error
+
+        try:
+            payload = response.json()
+        except ValueError as error:
+            raise ApiRequestError(
+                f"Token request to {request.url} did not return JSON",
+                url=request.url,
+            ) from error
+
+        # A response that is a bare string is the token; there is no path to follow.
+        if isinstance(payload, str):
+            token = payload
+        else:
+            token = self._resolve_json_path(payload, request.token_path)
+        if not isinstance(token, (str, int)) or isinstance(token, bool) or not token:
+            received = sorted(payload) if isinstance(payload, dict) else []
+            raise ApiRequestError(
+                f"Token response from {request.url} has no token at "
+                f"'{request.token_path}' (response keys: {received})",
+                url=request.url,
+            )
+
+        token = str(token)
+        register_secret(token)
+        return token
+
+    def _refresh_auth(self) -> bool:
+        """Give up the credentials the API just answered 401 to.
+
+        Under ``auth_type: token_request`` the token last sent is marked as
+        rejected, so the next :meth:`_get_auth_headers` call replaces it.
+        Override in an adapter that manages its own token to discard that one.
+
+        Returns:
+            True when there are credentials to renew; :meth:`_make_request` then
+            repeats the request once.
+        """
+        if self.api_config.auth_type != "token_request":
+            return False
+        self._rejected_token = getattr(self, "_sent_token", None)
+        return True
 
     def _get_auth_params(self) -> Dict[str, str]:
         """Get authentication query parameters based on auth config.
@@ -245,7 +365,8 @@ class BaseApiPipeline(BasePipeline):
 
         Sends ``api_config.method`` / ``api_config.body`` with the configured
         headers and authentication, through :meth:`_send_request` (which retries
-        transient failures).
+        transient failures). A 401 is repeated once with fresh credentials when
+        :meth:`_refresh_auth` has any to renew.
 
         Args:
             url: Override URL (used by next_url pagination). Defaults to
@@ -267,6 +388,35 @@ class BaseApiPipeline(BasePipeline):
         if query_params is None:
             query_params = self.api_config.query_params
 
+        request_kwargs = self._configured_request_kwargs(url, query_params)
+
+        # Params are logged as the unencoded dict, not the prepared URL: the log
+        # redaction filter matches resolved secrets verbatim, and URL-encoding
+        # (e.g. '+' -> '%2B') would let one slip through.
+        self.logger.debug(
+            f"Making API request: {self.api_config.method} {url} "
+            f"params={request_kwargs['params'] or {}}"
+        )
+
+        try:
+            response = self._send_request(self.api_config.method, url, **request_kwargs)
+        except ApiRequestError as error:
+            if error.status_code != 401 or not self._refresh_auth():
+                raise
+            self.logger.info(
+                "API answered 401: authenticating again and repeating the request once"
+            )
+            response = self._send_request(
+                self.api_config.method,
+                url,
+                **self._configured_request_kwargs(url, query_params),
+            )
+        return response.json()
+
+    def _configured_request_kwargs(
+        self, url: str, query_params: Optional[Dict[str, Any]]
+    ) -> Dict[str, Any]:
+        """Build the configured request's headers, params and body, with auth."""
         headers = {"Content-Type": "application/json"}
         if self.api_config.headers:
             headers.update(self.api_config.headers)
@@ -280,20 +430,10 @@ class BaseApiPipeline(BasePipeline):
             missing = {k: v for k, v in auth_params.items() if k not in in_url}
             query_params = {**(query_params or {}), **missing}
 
-        # Params are logged as the unencoded dict, not the prepared URL: the log
-        # redaction filter matches resolved secrets verbatim, and URL-encoding
-        # (e.g. '+' -> '%2B') would let one slip through.
-        self.logger.debug(
-            f"Making API request: {self.api_config.method} {url} "
-            f"params={query_params or {}}"
-        )
-
         request_kwargs: Dict[str, Any] = {"params": query_params, "headers": headers}
         if self.api_config.body is not None:
             request_kwargs["json"] = self.api_config.body
-
-        response = self._send_request(self.api_config.method, url, **request_kwargs)
-        return response.json()
+        return request_kwargs
 
     def _send_request(self, method: str, url: str, **kwargs: Any) -> requests.Response:
         """Send one HTTP request, retrying transient failures.

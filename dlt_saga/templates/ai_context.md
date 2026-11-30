@@ -187,7 +187,9 @@ token = resolve_secret(self.source_config.api_token)
 
 If your source is a REST API, inherit from `BaseApiPipeline` instead of `BasePipeline`. It provides:
 - HTTP request handling with retries and backoff
-- Authentication (API key, bearer token, HTTP basic)
+- Authentication (API key, bearer token, HTTP basic, and `token_request`: a login / OAuth2
+  client-credentials request described in YAML under `auth_token_request`, with the token
+  fetched on first use and renewed on a 401; don't write token-fetching code for that)
 - JSON response extraction via `response_path`
 - Pagination (offset, page, cursor, next_url)
 
@@ -214,7 +216,7 @@ for a request), then `_make_request()` / `_extract_data_from_response()`. **Don'
 `extract_data()` on an API pipeline** — you'd lose the built-in pagination. For most REST APIs you
 override nothing and configure auth + pagination + `response_path` in YAML.
 
-Multi-step APIs (create → poll → download reports, POST-body paging, OAuth2 token fetch, CSV
+Multi-step APIs (create → poll → download reports, POST-body paging, CSV
 responses): call `self._send_request(method, url, **requests_kwargs)` from `fetch_data`. It returns
 the `requests.Response` with saga's retries (429/5xx/timeouts, any method, `Retry-After`) and
 `ApiRequestError` on failure. Auth is not added implicitly — pass
