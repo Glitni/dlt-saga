@@ -1137,18 +1137,29 @@ def config_class_for_adapter(
 ) -> Optional[type]:
     """Resolve the ``*Config`` dataclass an adapter's configs are validated against.
 
-    Resolves the pipeline class (via the same registry logic used at runtime),
-    then walks its package ancestry for the nearest ``config.py`` that defines a
-    ``*Config`` dataclass — mirroring how schema generation discovers configs.
-    Returns the dataclass, or ``None`` if none can be resolved (e.g. an
-    unresolvable adapter).
+    Resolves the pipeline class (via the same registry logic used at runtime)
+    and returns the ``config_class`` it declares. A pipeline that declares none
+    falls back to the nearest ``config.py`` in its package ancestry. Returns
+    ``None`` if none can be resolved (e.g. an unresolvable adapter).
     """
-    from dlt_saga.pipelines.registry import _NAMESPACE_REGISTRY, get_pipeline_class
+    from dlt_saga.pipelines.config_class import resolve_config_class
+    from dlt_saga.pipelines.registry import get_pipeline_class
 
     try:
         pipeline_cls = get_pipeline_class(pipeline_group, config_path, adapter)
     except Exception:
         return None
+
+    return resolve_config_class(pipeline_cls, _nearest_config_class(pipeline_cls))
+
+
+def _nearest_config_class(pipeline_cls: type) -> Optional[type]:
+    """Return the ``*Config`` dataclass in the nearest ``config.py`` above a pipeline.
+
+    Walks the pipeline's package ancestry, mirroring how schema generation
+    discovers configs.
+    """
+    from dlt_saga.pipelines.registry import _NAMESPACE_REGISTRY
 
     pkg = pipeline_cls.__module__.rsplit(".", 1)[0]
     bases = tuple(_NAMESPACE_REGISTRY.values())

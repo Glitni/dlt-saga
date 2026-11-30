@@ -132,7 +132,6 @@ disposition and destination hints, and records load state in `_saga_load_info`.
 
 ```python
 import logging
-from dataclasses import fields as dataclass_fields
 from typing import Any, Dict, List, Optional, Tuple
 
 import dlt
@@ -144,12 +143,13 @@ logger = logging.getLogger(__name__)
 
 
 class MyServicePipeline(BasePipeline):
+    # The config dataclass this pipeline builds; saga validate and the generated
+    # schema check configs against it.
+    config_class = MyServiceConfig
+
     def __init__(self, config: Dict[str, Any], log_prefix: Optional[str] = None):
-        # Parse source-specific config (includes inherited fields)
-        field_names = {f.name for f in dataclass_fields(MyServiceConfig)}
-        self.source_config = MyServiceConfig(
-            **{k: v for k, v in config.items() if k in field_names}
-        )
+        # from_dict keeps only the keys the config declares (includes inherited fields)
+        self.source_config = MyServiceConfig.from_dict(config)
         super().__init__(config, log_prefix)
 
     def extract_data(self) -> List[Tuple[Any, str]]:
@@ -193,16 +193,20 @@ If your source is a REST API, inherit from `BaseApiPipeline` instead of `BasePip
 
 ```python
 from dlt_saga.pipelines.api.base import BaseApiPipeline
-from dlt_saga.pipelines.api.config import ApiConfig
+from .config import MyApiConfig
 
 
 class MyApiPipeline(BaseApiPipeline):
     """Pipeline for MyApi — inherits all REST API functionality."""
 
-    # Override _create_api_config if you need a custom config subclass:
-    # def _create_api_config(self, config_dict):
-    #     return MyApiConfig(**{k: v for k, v in config_dict.items() if k in field_names})
+    # Only when you add config fields in a MyApiConfig(ApiConfig) subclass;
+    # self.api_config is built from it. Leave it out to use ApiConfig.
+    config_class = MyApiConfig
 ```
+
+A pipeline whose package defines a config subclass in `config.py` but doesn't set `config_class`
+to it runs with the parent's config: the new fields are dropped and their validation never runs.
+`saga validate` reports this as an error.
 
 `BaseApiPipeline` already implements `extract_data()` (pagination + `dlt.resource` + description).
 The override hooks, lowest-impact first, are `fetch_data(self) -> list` (return the record dicts

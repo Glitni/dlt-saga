@@ -12,7 +12,7 @@ import re
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
-from typing import TYPE_CHECKING, Iterator, Optional
+from typing import TYPE_CHECKING, ClassVar, Iterator, Optional, Type
 
 from dlt_saga.pipeline_config.base_config import resolve_write_disposition
 from dlt_saga.pipelines.base_pipeline import BasePipeline
@@ -62,6 +62,8 @@ class NativeLoadPipeline(BasePipeline):
     overridden; ``extract_data()`` raises NotImplementedError.
     """
 
+    config_class: ClassVar[Type[NativeLoadConfig]] = NativeLoadConfig
+
     # Objects matched by file_pattern in the current run's discovery, before
     # state dedup (see _discover_new_files).
     _matched_count: int = 0
@@ -94,7 +96,7 @@ class NativeLoadPipeline(BasePipeline):
                 f"'append+historize', or 'replace+historize', got: {write_disp!r}"
             )
 
-        self.native_config = NativeLoadConfig.from_dict(config)
+        self.native_config = self.config_class.from_dict(config)
         self._is_replace: bool = base_disp == "replace"
         self._incremental: bool = self.native_config.incremental
 

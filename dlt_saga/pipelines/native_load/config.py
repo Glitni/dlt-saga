@@ -1,6 +1,5 @@
 """Configuration for the native_load pipeline adapter."""
 
-import dataclasses
 import logging
 import re
 import warnings
@@ -720,14 +719,3 @@ class NativeLoadConfig(BaseConfig):
                 "partition_prefix_pattern is set but `filename_date_regex` is absent; "
                 "partition-prefix walk requires date fields and will be skipped."
             )
-
-    @classmethod
-    def from_dict(cls, data: dict) -> "NativeLoadConfig":
-        """Create a NativeLoadConfig from a pipeline config dict.
-
-        Unknown keys are silently ignored so YAML configs that include
-        destination-shared keys (schema_name, pipeline_name, etc.) don't raise.
-        """
-        known = {f.name for f in dataclasses.fields(cls)}
-        filtered = {k: v for k, v in data.items() if k in known}
-        return cls(**filtered)

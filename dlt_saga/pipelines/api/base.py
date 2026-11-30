@@ -3,16 +3,17 @@
 import logging
 import time
 from base64 import b64encode
-from dataclasses import fields
 from typing import (
     TYPE_CHECKING,
     Any,
+    ClassVar,
     Dict,
     Iterable,
     Iterator,
     List,
     Optional,
     Tuple,
+    Type,
     Union,
 )
 from urllib.parse import parse_qs, quote_plus, urljoin, urlsplit
@@ -88,7 +89,10 @@ class BaseApiPipeline(BasePipeline):
     handling authentication, and extracting data from JSON responses.
 
     Specific APIs can inherit from this class and override methods as needed.
+    A subclass with its own config dataclass sets ``config_class`` to it.
     """
+
+    config_class: ClassVar[Type[ApiConfig]] = ApiConfig
 
     def __init__(self, config: Dict[str, Any], log_prefix: str = None):
         """Initialize API pipeline.
@@ -99,15 +103,10 @@ class BaseApiPipeline(BasePipeline):
         """
         super().__init__(config, log_prefix)
 
-        # Parse API-specific config via factory method (subclasses override)
         self.api_config = self._create_api_config(config)
 
     def _create_api_config(self, config_dict: Dict[str, Any]) -> ApiConfig:
-        """Create the API config object for this pipeline.
-
-        Subclasses should override this to return their specific config type
-        (e.g. MblMedietallConfig, LivewrappedConfig). This eliminates double
-        config construction — only one config object is created per pipeline.
+        """Build the pipeline's config object from ``config_class``.
 
         Args:
             config_dict: Configuration dictionary
@@ -115,10 +114,7 @@ class BaseApiPipeline(BasePipeline):
         Returns:
             ApiConfig (or subclass) object
         """
-        config_field_names = {f.name for f in fields(ApiConfig)}
-        return ApiConfig(
-            **{k: v for k, v in config_dict.items() if k in config_field_names}
-        )
+        return self.config_class.from_dict(config_dict)
 
     def _get_auth_headers(self) -> Dict[str, str]:
         """Get authentication headers based on auth config.

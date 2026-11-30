@@ -1,5 +1,4 @@
-from dataclasses import fields
-from typing import Any, Dict, List, Tuple
+from typing import Any, ClassVar, Dict, List, Tuple, Type
 
 import dlt
 
@@ -22,12 +21,11 @@ class SharePointPipeline(BasePipeline):
     (e.g. Azure Key Vault) and resolved at runtime.
     """
 
+    config_class: ClassVar[Type[SharePointConfig]] = SharePointConfig
+
     def __init__(self, config: Dict[str, Any], log_prefix: str = None):
         config = apply_deprecated_aliases(config)
-        config_field_names = {f.name for f in fields(SharePointConfig)}
-        self.source_config = SharePointConfig(
-            **{k: v for k, v in config.items() if k in config_field_names}
-        )
+        self.source_config = self.config_class.from_dict(config)
         self.client = SharePointClient(self.source_config)
         super().__init__(config, log_prefix)
 

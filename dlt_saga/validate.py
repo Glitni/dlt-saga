@@ -121,6 +121,11 @@ def _validate_adapter(config: PipelineConfig, result: ValidationResult):
 
 def _validate_source_config(config: PipelineConfig, result: ValidationResult):
     """Find the source config class and try to instantiate it."""
+    from dlt_saga.pipelines.config_class import (
+        config_declaration,
+        resolve_config_class,
+        undeclared_config_class,
+    )
     from dlt_saga.pipelines.registry import get_pipeline_class
 
     try:
@@ -154,6 +159,21 @@ def _validate_source_config(config: PipelineConfig, result: ValidationResult):
             break
         package_path = package_path.rsplit(".", 1)[0]
 
+    undeclared = undeclared_config_class(pipeline_cls, config_class)
+    declaration = config_declaration(pipeline_cls)
+    if undeclared is not None and declaration is not None:
+        built = declaration.config_class.__name__
+        result.errors.append(
+            f"{pipeline_cls.__name__} builds its config as {built} (config_class "
+            f"inherited from {declaration.declared_by.__name__}), but "
+            f"{undeclared.__module__} defines {undeclared.__name__}: its fields "
+            f"are dropped and its validation never runs. Set `config_class = "
+            f"{undeclared.__name__}` on the pipeline class to build it, or "
+            f"`config_class = {built}` to keep building {built}."
+        )
+
+    config_class = resolve_config_class(pipeline_cls, config_class)
+
     if config_class is None:
         result.warnings.append(
             f"No BaseConfig subclass found for {pipeline_cls.__module__} — "
@@ -161,12 +181,8 @@ def _validate_source_config(config: PipelineConfig, result: ValidationResult):
         )
         return
 
-    # Filter config_dict to only fields the config class knows about
-    known_fields = {f.name for f in config_class.__dataclass_fields__.values()}
-    filtered = {k: v for k, v in config.config_dict.items() if k in known_fields}
-
     try:
-        config_class(**filtered)
+        config_class.from_dict(config.config_dict)
     except (ValueError, TypeError) as e:
         result.errors.append(f"Source config error: {e}")
 

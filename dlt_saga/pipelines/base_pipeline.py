@@ -1,12 +1,13 @@
 import logging
 import os
 from datetime import datetime, timezone
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, ClassVar, Dict, List, Optional, Tuple, Type
 
 import dlt
 
 from dlt_saga.destinations.factory import DestinationFactory
 from dlt_saga.pipeline_config.base_config import resolve_write_disposition
+from dlt_saga.pipelines.base_config import BaseConfig
 from dlt_saga.pipelines.target.config import MergeStrategy, TargetConfig
 from dlt_saga.pipelines.target.writer import TargetWriter
 from dlt_saga.utility.cli.logging import YELLOW, PrefixedLoggerAdapter, colorize
@@ -105,6 +106,10 @@ def build_target_config(config: Dict[str, Any]) -> TargetConfig:
 
 
 class BasePipeline:
+    # The dataclass this pipeline builds its source config from. `saga validate`,
+    # schema generation and `saga lint` read it, so they check the class the run uses.
+    config_class: ClassVar[Optional[Type[BaseConfig]]] = None
+
     def __init__(self, config: Dict[str, Any], log_prefix: Optional[str] = None):
         self.config_dict = config or {}
         self.base_table_name = config.get("base_table_name")

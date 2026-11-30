@@ -246,7 +246,6 @@ def _pipeline_py_generic(name: str, class_name: str, adapter: str) -> str:
 """Pipeline for the {name} source."""
 
 import logging
-from dataclasses import fields as dataclass_fields
 from typing import Any, Dict, List, Optional, Tuple
 
 import dlt
@@ -267,13 +266,14 @@ class {class_name}Pipeline(BasePipeline):
     client.py.
     """
 
+    # The config dataclass this pipeline builds; saga validate and the generated
+    # schema check configs against it.
+    config_class = {class_name}Config
+
     def __init__(self, config: Dict[str, Any], log_prefix: Optional[str] = None):
-        # Parse only the keys this config understands (includes inherited
-        # BaseConfig/Target fields); the rest are handled by the base pipeline.
-        field_names = {{f.name for f in dataclass_fields({class_name}Config)}}
-        self.source_config = {class_name}Config(
-            **{{k: v for k, v in config.items() if k in field_names}}
-        )
+        # from_dict keeps only the keys this config declares (including inherited
+        # BaseConfig fields); the rest are handled by the base pipeline.
+        self.source_config = {class_name}Config.from_dict(config)
         self.client = {class_name}Client(self.source_config)
         super().__init__(config, log_prefix)
 
@@ -349,8 +349,6 @@ def _pipeline_py_api(name: str, class_name: str, adapter: str) -> str:
 """Pipeline for the {name} API source."""
 
 import logging
-from dataclasses import fields as dataclass_fields
-from typing import Any, Dict
 
 from dlt_saga.pipelines.api.base import BaseApiPipeline
 
@@ -366,12 +364,8 @@ class {class_name}Pipeline(BaseApiPipeline):
     pagination from BaseApiPipeline. Bound via ``adapter: {adapter}``.
     """
 
-    def _create_api_config(self, config_dict: Dict[str, Any]) -> {class_name}Config:
-        """Build this pipeline's config object (overrides ApiConfig factory)."""
-        field_names = {{f.name for f in dataclass_fields({class_name}Config)}}
-        return {class_name}Config(
-            **{{k: v for k, v in config_dict.items() if k in field_names}}
-        )
+    # The config dataclass self.api_config is built from.
+    config_class = {class_name}Config
 
     # Override hooks, lowest-impact first — for most REST APIs you need NONE of
     # these: configuring auth + pagination + response_path in the pipeline YAML
@@ -439,9 +433,8 @@ def _pipeline_py_date_window(name: str, class_name: str, adapter: str) -> str:
 """Pipeline for the {name} date-window API source."""
 
 import logging
-from dataclasses import fields as dataclass_fields
 from datetime import date
-from typing import Any, Dict, List
+from typing import Any, List
 
 from dlt_saga.pipelines.api.date_window import DateWindowApiPipeline
 
@@ -465,12 +458,8 @@ class {class_name}Pipeline(DateWindowApiPipeline):
     needs a custom shape.
     """
 
-    def _create_api_config(self, config_dict: Dict[str, Any]) -> {class_name}Config:
-        """Build this pipeline's config object (overrides the base factory)."""
-        field_names = {{f.name for f in dataclass_fields({class_name}Config)}}
-        return {class_name}Config(
-            **{{k: v for k, v in config_dict.items() if k in field_names}}
-        )
+    # The config dataclass self.api_config is built from.
+    config_class = {class_name}Config
 
     # Override _fetch_window ONLY when the window can't go in plain query params
     # (e.g. a report body, a custom cursor, or per-row enrichment). You still get

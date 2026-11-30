@@ -4,8 +4,8 @@ This class defines generic fields that are common to all pipeline types
 and control pipeline execution and source extraction behavior.
 """
 
-from dataclasses import dataclass, field
-from typing import Any, Dict, List, Optional
+from dataclasses import dataclass, field, fields
+from typing import Any, Dict, List, Optional, Self
 
 from dlt_saga.utility.filters import filter_field_metadata as _filter_field_metadata
 
@@ -151,6 +151,16 @@ class BaseConfig:
             "description": "Override end value for incremental pipelines (format depends on pipeline type, default: YYYY-MM-DD)",
         },
     )
+
+    @classmethod
+    def from_dict(cls, data: Dict[str, Any]) -> Self:
+        """Build this config from a pipeline config dict.
+
+        Keys the dataclass doesn't declare are ignored: a pipeline config also
+        carries target, destination and naming keys that belong to other layers.
+        """
+        known = {f.name for f in fields(cls)}
+        return cls(**{k: v for k, v in data.items() if k in known})
 
     def __post_init__(self):
         """Validate configuration after initialization."""
