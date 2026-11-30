@@ -218,20 +218,35 @@ class DuckDBDestination(Destination):
             raise
 
     def get_max_column_value(self, table_id: str, column: str) -> Any:
-        """Get the maximum value of a column in a DuckDB table."""
+        """Get the maximum value of a column in a DuckDB table.
+
+        ``table_id`` is the ``database.schema.table`` id callers build the same
+        way for every destination.
+        """
         try:
             result = self.connection.execute(
-                f'SELECT MAX("{column}") as max_value FROM {table_id}'
+                f'SELECT MAX("{column}") as max_value '
+                f"FROM {self._without_placeholder_database(table_id)}"
             ).fetchone()
-            if result and result[0] is not None:
-                return result[0]
+        except duckdb.CatalogException:
+            # Missing table or schema = first run. Anything else (an unknown
+            # column, a bad id) propagates rather than passing for a first run,
+            # which would silently re-extract from scratch.
             return None
-        except Exception as e:
-            # Missing target table = first run → None. Other errors propagate
-            # rather than silently re-extracting from scratch / duplicating rows.
-            if looks_like_missing_table(e):
-                return None
-            raise
+        if result and result[0] is not None:
+            return result[0]
+        return None
+
+    def _without_placeholder_database(self, table_id: str) -> str:
+        """Drop the ``config.database`` part from a ``database.schema.table`` id.
+
+        That name stands in for a project in ids and logs; it is not a catalog
+        DuckDB can resolve, so the table is addressed as ``schema.table``.
+        """
+        prefix = f"{self.config.database}."
+        if table_id.count(".") == 2 and table_id.startswith(prefix):
+            return table_id[len(prefix) :]
+        return table_id
 
     def execute_sql(self, sql: str, schema_name: Optional[str] = None) -> Any:
         """Execute a SQL statement against DuckDB.

@@ -2,7 +2,8 @@
 
 The unit tests show that each batch's resource is built only when asked for.
 These run a real pipeline through ``BasePipeline.run`` to show what that buys:
-a run that fails partway keeps the batches it had loaded.
+a run that fails partway keeps the batches it had loaded, and the next run
+resumes from them through the warehouse watermark.
 """
 
 from datetime import date
@@ -88,6 +89,17 @@ class TestLoadBatches:
         assert not result.success
         assert "source unavailable" in result.error
         assert _loaded_days(db_path) == [date(2024, 3, day) for day in range(1, 5)]
+
+    def test_next_run_resumes_after_the_last_loaded_batch(self, db_path):
+        _DIAL["fail_from"] = date(2024, 3, 5)
+        _run(db_path, overlap=0)
+
+        _DIAL.update(fail_from=None, fetched=[])
+        resumed = _run(db_path, overlap=0)
+
+        assert resumed.success, resumed.error
+        assert _DIAL["fetched"] == [(date(2024, 3, 5), date(2024, 3, 6))]
+        assert _loaded_days(db_path) == [date(2024, 3, day) for day in range(1, 7)]
 
     def test_complete_run_loads_every_batch_once(self, db_path):
         result = _run(db_path)

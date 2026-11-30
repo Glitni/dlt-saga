@@ -208,6 +208,85 @@ class TestDuckDBSaveLoadInfo:
             dest.close()
 
 
+@pytest.fixture
+def events_destination():
+    """A DuckDB destination holding ``raw.events`` with two dated rows."""
+    from dlt_saga.testing import make_destination
+
+    dest = make_destination()
+    dest.connection.execute('CREATE SCHEMA "raw"')
+    dest.connection.execute(
+        "CREATE TABLE raw.events AS SELECT * FROM (VALUES "
+        "(DATE '2024-03-01'), (DATE '2024-03-04')) AS t(event_date)"
+    )
+    yield dest
+    dest.close()
+
+
+@pytest.mark.unit
+class TestDuckDBMaxColumnValue:
+    def test_reads_the_table_behind_a_database_qualified_id(self, events_destination):
+        """Incremental pipelines build the id as ``database.schema.table``; the
+        database part is a placeholder DuckDB has no catalog for."""
+        from datetime import date
+
+        dest = events_destination
+        table_id = f"{dest.config.database}.raw.events"
+
+        assert dest.get_max_column_value(table_id, "event_date") == date(2024, 3, 4)
+
+    def test_reads_a_schema_qualified_id(self, events_destination):
+        from datetime import date
+
+        value = events_destination.get_max_column_value("raw.events", "event_date")
+
+        assert value == date(2024, 3, 4)
+
+    def test_schema_named_like_the_placeholder_is_not_stripped(self):
+        from dlt_saga.testing import make_destination
+
+        dest = make_destination()
+        try:
+            schema = dest.config.database
+            dest.connection.execute(f'CREATE SCHEMA "{schema}"')
+            dest.connection.execute(f'CREATE TABLE "{schema}".events AS SELECT 7 AS n')
+
+            assert dest.get_max_column_value(f"{schema}.events", "n") == 7
+        finally:
+            dest.close()
+
+    def test_empty_table_has_no_value(self, events_destination):
+        dest = events_destination
+        dest.connection.execute("DELETE FROM raw.events")
+
+        table_id = f"{dest.config.database}.raw.events"
+        assert dest.get_max_column_value(table_id, "event_date") is None
+
+    @pytest.mark.parametrize("table", ["raw.missing", "no_such_schema.events"])
+    def test_missing_table_or_schema_is_a_first_run(self, events_destination, table):
+        dest = events_destination
+        table_id = f"{dest.config.database}.{table}"
+
+        assert dest.get_max_column_value(table_id, "event_date") is None
+
+    def test_unknown_column_is_not_mistaken_for_a_first_run(self, events_destination):
+        import duckdb
+
+        dest = events_destination
+        table_id = f"{dest.config.database}.raw.events"
+
+        with pytest.raises(duckdb.BinderException):
+            dest.get_max_column_value(table_id, "no_such_col")
+
+    def test_unknown_catalog_is_not_mistaken_for_a_first_run(self, events_destination):
+        import duckdb
+
+        with pytest.raises(duckdb.BinderException):
+            events_destination.get_max_column_value(
+                "other_catalog.raw.events", "event_date"
+            )
+
+
 @pytest.mark.unit
 class TestDuckDBConcurrentExecuteSql:
     """`saga report` queries from a thread pool over one shared connection.
