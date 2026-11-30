@@ -27,9 +27,8 @@ class by mixing :class:`DateWindowResolver` into a plain ``BasePipeline``.
 """
 
 import time
-from dataclasses import fields
 from datetime import date, timedelta
-from typing import Any, Iterable, Iterator, List, Tuple
+from typing import Any, ClassVar, Iterable, Iterator, List, Tuple, Type
 
 import dlt
 
@@ -44,11 +43,7 @@ class DateWindowApiPipeline(DateWindowResolver, BaseApiPipeline):
     See the module docstring for the loading model and the three usage tiers.
     """
 
-    def _create_api_config(self, config_dict: dict) -> DateWindowApiConfig:
-        config_field_names = {f.name for f in fields(DateWindowApiConfig)}
-        return DateWindowApiConfig(
-            **{k: v for k, v in config_dict.items() if k in config_field_names}
-        )
+    config_class: ClassVar[Type[DateWindowApiConfig]] = DateWindowApiConfig
 
     @property
     def window_config(self) -> DateWindowApiConfig:

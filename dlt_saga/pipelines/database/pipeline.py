@@ -1,8 +1,7 @@
 """Database pipeline using ConnectorX for high-performance extraction."""
 
 import logging
-from dataclasses import fields
-from typing import Any, Dict, List, Tuple
+from typing import Any, ClassVar, Dict, List, Tuple, Type
 
 import dlt
 
@@ -21,6 +20,8 @@ class DatabasePipeline(BasePipeline):
     high-performance data extraction.
     """
 
+    config_class: ClassVar[Type[DatabaseConfig]] = DatabaseConfig
+
     def __init__(self, config: Dict[str, Any], log_prefix: str = None):
         """Initialize database pipeline.
 
@@ -28,12 +29,7 @@ class DatabasePipeline(BasePipeline):
             config: Pipeline configuration dictionary
             log_prefix: Optional prefix for log messages
         """
-        # Extract database-specific config
-        # Use fields() to get all fields including inherited ones from BaseConfig
-        config_field_names = {f.name for f in fields(DatabaseConfig)}
-        self.source_config = DatabaseConfig(
-            **{k: v for k, v in config.items() if k in config_field_names}
-        )
+        self.source_config = self.config_class.from_dict(config)
 
         # Initialize client
         self.client = DatabaseClient(self.source_config)

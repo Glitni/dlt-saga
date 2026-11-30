@@ -1,6 +1,5 @@
 import logging
-from dataclasses import fields
-from typing import Any, Dict, Iterator, List, Optional, Tuple
+from typing import Any, ClassVar, Dict, Iterator, List, Optional, Tuple, Type
 
 import dlt
 
@@ -15,13 +14,10 @@ logger = logging.getLogger(__name__)
 
 
 class FilesystemPipeline(BasePipeline):
+    config_class: ClassVar[Type[FilesystemConfig]] = FilesystemConfig
+
     def __init__(self, config: Dict[str, Any], log_prefix: str = None):
-        # Process source config
-        # Use fields() to get all fields including inherited ones from BaseConfig
-        config_field_names = {f.name for f in fields(FilesystemConfig)}
-        self.source_config = FilesystemConfig(
-            **{k: v for k, v in config.items() if k in config_field_names}
-        )
+        self.source_config = self.config_class.from_dict(config)
 
         # Initialize client
         self.client = FilesystemClient(self.source_config)

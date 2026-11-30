@@ -1,6 +1,5 @@
 import logging
-from dataclasses import fields
-from typing import Any, Dict, List, Tuple
+from typing import Any, ClassVar, Dict, List, Tuple, Type
 
 import dlt
 
@@ -14,13 +13,10 @@ logger = logging.getLogger(__name__)
 
 
 class GoogleSheetsPipeline(BasePipeline):
+    config_class: ClassVar[Type[GSheetsConfig]] = GSheetsConfig
+
     def __init__(self, config: Dict[str, Any], log_prefix: str = None):
-        # Process source config
-        # Use fields() to get all fields including inherited ones from BaseConfig
-        config_field_names = {f.name for f in fields(GSheetsConfig)}
-        self.source_config = GSheetsConfig(
-            **{k: v for k, v in config.items() if k in config_field_names}
-        )
+        self.source_config = self.config_class.from_dict(config)
 
         # Initialize client
         self.client = GSheetsClient(self.source_config)

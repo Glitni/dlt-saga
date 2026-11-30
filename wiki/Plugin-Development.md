@@ -139,13 +139,15 @@ change between versions. Key ones:
 - `_build_destination_hints(description)` — builds partitioning/clustering hints
 - `_manage_table_access(table_ids)` — applies access controls
 
-### Config Factory Pattern
+### Declaring the config class
 
-If your pipeline type has a specific configuration dataclass, use the
-factory method pattern inherited from `BaseApiPipeline`:
+A pipeline names the configuration dataclass it builds with the `config_class`
+attribute. The run, `saga validate`, the generated JSON schema and `saga lint`
+all read it, so they check a config file against the same class.
 
 ```python
-from dataclasses import dataclass, field, fields
+from dataclasses import dataclass, field
+from dlt_saga.pipelines.api.base import BaseApiPipeline
 from dlt_saga.pipelines.api.config import ApiConfig
 
 
@@ -162,7 +164,29 @@ class MyApiConfig(ApiConfig):
         super().__post_init__()
         if not self.api_url.startswith("https://"):
             raise ValueError("api_url must be set and use HTTPS")
+
+
+class MyApiPipeline(BaseApiPipeline):
+    config_class = MyApiConfig
 ```
+
+`BaseApiPipeline` builds `self.api_config` from `config_class`, and the built-in
+adapters build `self.source_config` from theirs, so extending one needs no
+`__init__` override: `class MyPipeline(FilesystemPipeline)` with
+`config_class = MyConfig` is enough. A from-scratch `BasePipeline` builds its own
+config with `MyConfig.from_dict(config)`, which keeps the keys the dataclass
+declares and ignores the rest, and sets `config_class = MyConfig` beside it.
+
+A pipeline whose package defines a config subclass in `config.py` without
+setting `config_class` to it runs with the parent's config: the subclass's
+fields are dropped and its `__post_init__` never runs. `saga validate` reports
+that as an error. Set `config_class` to the subclass to build it, or to the
+parent's class when the pipeline is meant to keep that one (on the pipeline, or
+on a base class its package shares).
+
+A pipeline that declares no `config_class` anywhere in its class hierarchy, or
+that builds its config in its own `__init__` or `_create_api_config`, is matched
+to the nearest `config.py` in its package instead.
 
 ### Pipeline YAML Config
 

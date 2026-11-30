@@ -252,7 +252,7 @@ class TestGeneratedCodeConventions:
             tmp_path / "pipelines" / "api" / "weather" / "pipeline.py"
         ).read_text()
         assert "BaseApiPipeline" in pipeline
-        assert "_create_api_config" in pipeline
+        assert "config_class = WeatherConfig" in pipeline
 
     def test_date_window_kind_inherits_date_window_pipeline(self, tmp_path):
         run_new_adapter("metrics", kind="api-date-window", target=tmp_path)
