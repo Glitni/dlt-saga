@@ -24,7 +24,6 @@ from dlt_saga.historize.sql import (
     HistorizeSqlBuilder,
     build_source_relation,
     failed_cast_alias,
-    snapshot_range_filter,
 )
 from dlt_saga.historize.state import (
     FingerprintChanges,
@@ -1804,22 +1803,21 @@ class HistorizeRunner:
             value_columns, snapshot_upper_bound=max_snapshot
         )
         self.logger.debug(f"Full reprocess SQL ({len(sql)} chars)")
-        self.destination.execute_sql(sql, self.schema)
+        written = self.destination.execute_dml(sql, self.schema)
 
         finished_at = datetime.now(timezone.utc)
 
-        # Stats from the target (the rows we just wrote).
-        stats_sql = f"""
-            SELECT SUM(CASE WHEN NOT {self.config.is_deleted_column} THEN 1 ELSE 0 END) AS new_or_changed_rows,
-                   SUM(CASE WHEN {self.config.is_deleted_column} THEN 1 ELSE 0 END) AS deleted_rows
-            FROM {tgt}
-        """
-        rows = list(self.destination.execute_sql(stats_sql, self.schema))
-        row = rows[0] if rows else None
-        # SUM over an empty target returns NULL — coalesce so downstream formatting
-        # and logging never see None (an un-coalesced NULL count crashes f"{n:,}").
-        new_or_changed = (row.new_or_changed_rows if row else 0) or 0
-        deleted = (row.deleted_rows if row else 0) or 0
+        if self.config.track_deletions:
+            # The statement's count doesn't tell deletion markers from versions.
+            stats_sql = f"""
+                SELECT SUM(CASE WHEN {self.config.is_deleted_column} THEN 1 ELSE 0 END) AS deleted_rows
+                FROM {tgt}
+            """
+            rows = list(self.destination.execute_sql(stats_sql, self.schema))
+            deleted = (rows[0].deleted_rows if rows else 0) or 0
+        else:
+            deleted = 0
+        new_or_changed = written - deleted
         self.logger.debug(
             f"Full reprocess complete for {self.pipeline_name}: "
             f"{new_or_changed:,} rows, {deleted:,} deletions"
@@ -1877,35 +1875,12 @@ class HistorizeRunner:
         self.logger.debug(f"Incremental SQL ({len(sql)} chars)")
 
         t_sql = time.time()
-        self.destination.execute_sql(sql, self.schema)
+        new_or_changed, deleted = self._script_counts(
+            self.destination.execute_sql(sql, self.schema)
+        )
         self.logger.debug(f"Incremental SQL executed in {time.time() - t_sql:.1f}s")
 
         finished_at = datetime.now(timezone.utc)
-
-        # Get stats: count new/changed rows inserted + deletions marked
-        # Query target table for rows affected by processed snapshots
-        t_stats = time.time()
-        # Bounding by the batch's snapshot range counts exactly the rows this run
-        # wrote: the rollback prefix deleted everything at or above the batch's
-        # first snapshot before the insert, so nothing older survives in the range.
-        batch_range = snapshot_range_filter(
-            self.destination, self.config.valid_from_column, new_snapshots
-        )
-        tgt = self.target_table_id
-        stats_sql = f"""
-            SELECT
-                SUM(CASE WHEN NOT {self.config.is_deleted_column} THEN 1 ELSE 0 END) AS new_or_changed_rows,
-                SUM(CASE WHEN {self.config.is_deleted_column} THEN 1 ELSE 0 END) AS deleted_rows
-            FROM {tgt}
-            WHERE {batch_range}
-        """
-        rows = list(self.destination.execute_sql(stats_sql, self.schema))
-        row = rows[0] if rows else None
-        # SUM over the affected rows returns NULL when a snapshot batch produced
-        # no changes/deletions — coalesce to 0 so stats and logging never see None.
-        new_or_changed = (row.new_or_changed_rows if row else 0) or 0
-        deleted = (row.deleted_rows if row else 0) or 0
-        self.logger.debug(f"Stats query executed in {time.time() - t_stats:.1f}s")
         self.logger.debug(
             f"Incremental historization complete for {self.pipeline_name}: "
             f"{len(new_snapshots)} snapshot(s), {new_or_changed} changes, "
@@ -2029,17 +2004,16 @@ class HistorizeRunner:
         }
 
     def _execute_scd1(self, sql: str) -> Tuple[int, int]:
-        """Run an scd1 script; return ``(new_or_changed, deleted)`` rows written.
+        """Run scd1 SQL; return ``(new_or_changed, deleted)`` rows written.
 
-        The script selects ``deleted_rows`` only when deletions are tracked.
+        With deletions tracked the SQL is a script that ends by selecting both
+        counts; otherwise it is one statement and its affected-row count is
+        the number written.
         """
         self.logger.debug(f"SCD1 SQL ({len(sql)} chars)")
-        rows = list(self.destination.execute_sql(sql, self.schema))
-        if not rows:
-            return 0, 0
-        changed = rows[0].new_or_changed_rows or 0
-        deleted = (rows[0].deleted_rows or 0) if self.config.track_deletions else 0
-        return changed, deleted
+        if not self.sql_builder.scd1_reports_own_counts:
+            return self.destination.execute_dml(sql, self.schema), 0
+        return self._script_counts(self.destination.execute_sql(sql, self.schema))
 
     def _execute_insert_only(
         self,
@@ -2493,12 +2467,10 @@ class HistorizeRunner:
                 last_historized_snapshot=lag_reference,
                 rollback_prefix=False,
             )
-            self.destination.execute_sql(incremental_sql, target_schema)
-            self.logger.debug("Incremental re-run on staging complete")
-
-            new_or_changed, deleted = self._collect_partial_stats(
-                staging_table_id, snapshots_to_reprocess, target_schema
+            new_or_changed, deleted = self._script_counts(
+                self.destination.execute_sql(incremental_sql, target_schema)
             )
+            self.logger.debug("Incremental re-run on staging complete")
 
             self._swap_tables(staging_table_id, backup_table_id, target_schema)
             swap_succeeded = True
@@ -2585,31 +2557,16 @@ class HistorizeRunner:
             self.destination.execute_sql(rollback_stmts[1], target_schema)
             self.destination.execute_sql(rollback_stmts[2], target_schema)
 
-    def _collect_partial_stats(
-        self,
-        staging_table_id: str,
-        snapshots: List[str],
-        target_schema: str,
-    ) -> tuple:
-        """Query row counts from the staging table for reprocessed snapshots."""
-        # As in _run_incremental: the staging clone was rolled back from a boundary
-        # at or below the first reprocessed snapshot, so the range holds only rows
-        # this refresh rebuilt.
-        batch_range = snapshot_range_filter(
-            self.destination, self.config.valid_from_column, snapshots
-        )
-        stats_sql = f"""
-            SELECT
-                SUM(CASE WHEN NOT {self.config.is_deleted_column} THEN 1 ELSE 0 END) AS new_or_changed_rows,
-                SUM(CASE WHEN {self.config.is_deleted_column} THEN 1 ELSE 0 END) AS deleted_rows
-            FROM {staging_table_id}
-            WHERE {batch_range}
+    @staticmethod
+    def _script_counts(result: Any) -> Tuple[int, int]:
+        """``(new_or_changed, deleted)`` from a script ending in its counts row.
+
+        The sums are NULL when the script wrote nothing.
         """
-        stat_rows = list(self.destination.execute_sql(stats_sql, target_schema))
-        stat_row = stat_rows[0] if stat_rows else None
-        new_or_changed = stat_row.new_or_changed_rows if stat_row else 0
-        deleted = stat_row.deleted_rows if stat_row else 0
-        return new_or_changed, deleted
+        rows = list(result or [])
+        if not rows:
+            return 0, 0
+        return rows[0].new_or_changed_rows or 0, rows[0].deleted_rows or 0
 
     def _swap_tables(
         self,
