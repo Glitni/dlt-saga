@@ -144,6 +144,7 @@ class TestLinkConfigSchemas:
             identifier=str(cfg),
             pipeline_name="filesystem__sample",
             adapter="dlt_saga.filesystem",
+            config_dict={"write_disposition": "append"},
         )
         fake_source = SimpleNamespace(
             discover=lambda: ({"filesystem": [fake_config]}, {})
@@ -151,7 +152,7 @@ class TestLinkConfigSchemas:
 
         # Keep the test hermetic: don't import adapter packages.
         monkeypatch.setattr(
-            "dlt_saga.utility.link_schemas.schema_filename_for_adapter",
+            "dlt_saga.utility.generate_schemas.schema_filename_for_adapter",
             lambda adapter, pipeline_group="", config_path=None: (
                 "filesystem_config.json"
             ),
@@ -184,10 +185,11 @@ class TestLinkConfigSchemas:
             identifier=str(cfg),
             pipeline_name="mystery__x",
             adapter="unknown.adapter",
+            config_dict={"write_disposition": "append"},
         )
         fake_source = SimpleNamespace(discover=lambda: ({"mystery": [fake_config]}, {}))
         monkeypatch.setattr(
-            "dlt_saga.utility.link_schemas.schema_filename_for_adapter",
+            "dlt_saga.utility.generate_schemas.schema_filename_for_adapter",
             lambda adapter, pipeline_group="", config_path=None: None,
         )
         monkeypatch.setattr(
@@ -206,6 +208,37 @@ class TestLinkConfigSchemas:
         assert results[0].skipped_reason
         # Unresolvable config is left untouched.
         assert "yaml-language-server" not in cfg.read_text(encoding="utf-8")
+
+    def test_links_historize_only_config_without_an_adapter(
+        self, tmp_path, monkeypatch
+    ):
+        cfg = tmp_path / "configs" / "deliveries" / "orders.yml"
+        cfg.parent.mkdir(parents=True)
+        cfg.write_text("write_disposition: historize\n", encoding="utf-8")
+
+        fake_config = SimpleNamespace(
+            source_type="file",
+            identifier=str(cfg),
+            pipeline_name="deliveries__orders",
+            adapter=None,
+            config_dict={"write_disposition": "historize"},
+        )
+        fake_source = SimpleNamespace(
+            discover=lambda: ({"deliveries": [fake_config]}, {})
+        )
+        monkeypatch.setattr(
+            "dlt_saga.utility.cli.profiles._find_profiles_file", lambda: None
+        )
+
+        results = link_config_schemas(
+            tmp_path / "schemas",
+            config_source=fake_source,
+            project_root=tmp_path,
+        )
+
+        assert [r.schema_filename for r in results] == ["historize_only_config.json"]
+        first = cfg.read_text(encoding="utf-8").splitlines()[0]
+        assert first == f"{MODELINE_PREFIX}../../schemas/historize_only_config.json"
 
 
 @pytest.mark.unit

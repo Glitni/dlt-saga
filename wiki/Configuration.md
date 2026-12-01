@@ -585,6 +585,8 @@ historize:
   track_deletions: true
 ```
 
+A historize-only config needs no `adapter`, and is validated against its own schema, `historize_only_config.json` (see [Historize](Historize#external-data-historize-only)).
+
 ## Schema Validation
 
 JSON schema files in `schemas/` provide IDE autocomplete and validation. VS Code applies them automatically via `.vscode/settings.json`.

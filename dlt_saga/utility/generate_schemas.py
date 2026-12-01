@@ -1191,13 +1191,44 @@ def schema_filename_for_adapter(
     pipeline_group: str = "",
     config_path: Optional[str] = None,
 ) -> Optional[str]:
-    """Resolve the generated schema filename a config file should reference.
+    """Resolve the generated schema filename an adapter's configs reference.
 
     Returns the matching ``*_config.json`` filename, or ``None`` if no config
     class can be resolved (e.g. an unresolvable adapter).
     """
     cls = config_class_for_adapter(adapter, pipeline_group, config_path)
     return schema_filename_for_config_class(cls) if cls is not None else None
+
+
+def schema_filename_for_config(
+    config_dict: Dict[str, Any],
+    adapter: Optional[str],
+    pipeline_group: str = "",
+    config_path: Optional[str] = None,
+) -> Optional[str]:
+    """Resolve the generated schema filename a pipeline config should reference.
+
+    A historize-only config has no adapter and references the schema of
+    ``HistorizeOnlyConfig``; every other config references its adapter's.
+    """
+    from dlt_saga.historize.historize_only import (
+        HistorizeOnlyConfig,
+        is_historize_only,
+    )
+
+    if is_historize_only(config_dict):
+        return schema_filename_for_config_class(HistorizeOnlyConfig)
+    return schema_filename_for_adapter(adapter, pipeline_group, config_path)
+
+
+def _historize_only_schema() -> Dict[str, Dict[str, Any]]:
+    """The schema of a historize-only config, which no adapter provides."""
+    from dlt_saga.historize.historize_only import HistorizeOnlyConfig
+
+    filename = schema_filename_for_config_class(HistorizeOnlyConfig)
+    schema = generate_schema_for_pipeline("Historize-only", HistorizeOnlyConfig)
+    print(f"  [OK] Generated {filename} (HistorizeOnlyConfig)")
+    return {filename: schema}
 
 
 # ---------------------------------------------------------------------------
@@ -1307,7 +1338,8 @@ def generate_schemas(output_dir: Path, sync: bool = False) -> int:
     """Generate JSON schemas from all registered pipeline namespaces.
 
     Copies static schemas from ``dlt_saga/schemas/``, then generates schemas
-    for all pipeline config classes discovered via the namespace registry.
+    for all pipeline config classes discovered via the namespace registry and
+    for historize-only configs.
     Also generates project-level schemas (saga_project_config, profiles_config,
     packages_config).
 
@@ -1339,6 +1371,7 @@ def generate_schemas(output_dir: Path, sync: bool = False) -> int:
             print(f"  [OK] Copied {src.name}")
 
     all_schemas, had_error = _discover_namespace_schemas(_NAMESPACE_REGISTRY)
+    all_schemas.update(_historize_only_schema())
 
     # Teach the project-level schema about adapter-specific config keys so that
     # keys shared across a pipeline group via saga_project.yml validate.

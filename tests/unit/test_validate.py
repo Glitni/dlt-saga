@@ -294,6 +294,21 @@ class TestValidateHistorizeConfig:
         assert not result.is_valid
         assert any("source_schema" in e for e in result.errors)
 
+    def test_adapter_source_keys_are_not_read_as_an_external_source(self):
+        """With an ingest step, source_table belongs to the adapter."""
+        config = _make_config(
+            pipeline_group="database",
+            config_dict={
+                "write_disposition": "append+historize",
+                "primary_key": ["id"],
+                "database_type": "sqlite",
+                "source_database": "data.db",
+                "source_table": "orders",
+            },
+        )
+        result = validate_pipeline_config(config)
+        assert not any("source_schema" in e for e in result.errors)
+
     def test_no_historize_skips_check(self):
         """Non-historize config doesn't trigger historize validation."""
         config = _make_config(config_dict={"write_disposition": "append"})

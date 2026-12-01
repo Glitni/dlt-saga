@@ -1012,11 +1012,8 @@ class HistorizeConfig:
 
         return config
 
-    def validate(self, config_dict: Optional[Dict[str, Any]] = None) -> None:
+    def validate(self) -> None:
         """Validate the configuration.
-
-        Args:
-            config_dict: Top-level pipeline config dict for checking source fields
 
         Raises:
             ValueError: If configuration is invalid
@@ -1050,15 +1047,6 @@ class HistorizeConfig:
                     "Scoping deletion detection by a non-PK column would let two "
                     "distinct keys collide on the scope group and produce "
                     "inconsistent deletion timing."
-                )
-
-        if config_dict:
-            source_table = config_dict.get("source_table")
-            source_schema = config_dict.get("source_schema")
-            if source_table and not source_schema:
-                raise ValueError(
-                    "External source requires both source_schema and source_table. "
-                    "source_schema is missing."
                 )
 
     def _validate_nullable_key_columns(self) -> None:
