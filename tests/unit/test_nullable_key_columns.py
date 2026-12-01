@@ -140,7 +140,7 @@ class TestHistorizeConfig:
             top_level_nullable_key_columns=["region"],
         )
         with pytest.raises(ValueError, match="subset of primary_key"):
-            cfg.validate({"write_disposition": "historize"})
+            cfg.validate()
 
     def test_validate_accepts_a_subset(self):
         cfg = HistorizeConfig.from_dict(
@@ -148,7 +148,7 @@ class TestHistorizeConfig:
             top_level_primary_key=["customer_id", "region"],
             top_level_nullable_key_columns=["region"],
         )
-        cfg.validate({"write_disposition": "historize"})
+        cfg.validate()
 
 
 def _stub_destination():

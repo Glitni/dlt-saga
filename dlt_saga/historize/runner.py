@@ -19,6 +19,7 @@ from dlt_saga.historize.column_types import (
     reconcile_types,
 )
 from dlt_saga.historize.config import HistorizeConfig
+from dlt_saga.historize.historize_only import HistorizeOnlyConfig, is_historize_only
 from dlt_saga.historize.sql import (
     HistorizeSqlBuilder,
     build_source_relation,
@@ -90,26 +91,29 @@ class HistorizeRunner:
             PrefixedLoggerAdapter(logger, log_prefix) if log_prefix else logger
         )
 
-        # Build fully qualified source table ID
-        # Only use source_* fields for historize-only pipelines (write_disposition: "historize")
-        # For append+historize, the source is the ingested table
-        is_historize_only = resolve_write_disposition(self.config_dict) == "historize"
-        src_table = self.config_dict.get("source_table") if is_historize_only else None
-        if src_table:
+        # Only a historize-only pipeline names its source: with an ingest step
+        # the source is the ingested table, and the same keys may belong to the
+        # adapter.
+        external = (
+            HistorizeOnlyConfig.from_dict(self.config_dict)
+            if is_historize_only(self.config_dict)
+            else None
+        )
+        if external and external.source_table:
             # An external delivery may live in another project/catalog. When
             # source_database is set explicitly, qualify BOTH discovery and the
             # data read with it (discovery already reads cross-project via
             # columns_query; passing it here keeps the data read in step rather
             # than silently hitting the destination's own project). Omitted →
             # None, so get_full_table_id keeps its default own-project behavior.
-            configured_db = self.config_dict.get("source_database")
+            configured_db = external.source_database
             self._src_database = configured_db or database
-            self._src_schema = self.config_dict.get("source_schema")
-            self._src_table = src_table
+            self._src_schema = external.source_schema
+            self._src_table = external.source_table
             self.source_table_id = destination.get_full_table_id(
-                self._src_schema, src_table, database=configured_db
+                self._src_schema, self._src_table, database=configured_db
             )
-            name_parts = [configured_db, self._src_schema, src_table]
+            name_parts = [configured_db, self._src_schema, self._src_table]
         else:
             self._src_database = database
             self._src_schema = schema
@@ -438,7 +442,7 @@ class HistorizeRunner:
         Reads no source or target state, so a ``ValueError`` here means the run
         never started.
         """
-        self.config.validate(self.config_dict)
+        self.config.validate()
         self._validate_destination_capabilities()
 
     def _record_failure(self, started_at: datetime, error: Exception) -> None:

@@ -1,7 +1,8 @@
 """Link config files to their JSON schema via a yaml-language-server modeline.
 
 Each pipeline config file is matched to a schema based on the ``adapter`` it
-declares or inherits; the project-level files (``saga_project.yml``,
+declares or inherits, or to the historize-only schema when its
+``write_disposition`` is ``historize``; the project-level files (``saga_project.yml``,
 ``packages.yml``, ``profiles.yml``) map to their fixed schemas. Editors then get
 per-file validation/autocomplete without anyone adding
 ``# yaml-language-server: $schema=...`` by hand. This is editor-agnostic (any
@@ -19,7 +20,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import List, Optional
 
-from dlt_saga.utility.generate_schemas import schema_filename_for_adapter
+from dlt_saga.utility.generate_schemas import schema_filename_for_config
 
 logger = logging.getLogger(__name__)
 
@@ -199,9 +200,10 @@ def _link_mode_config_source():
 def link_config_schemas(
     schema_dir, config_source=None, project_root=None
 ) -> List[LinkResult]:
-    """Match every discovered config file to its adapter's schema modeline.
+    """Match every discovered config file to its schema modeline.
 
-    Pipeline configs are matched by adapter; the project-level files
+    Pipeline configs are matched by adapter, historize-only ones to their own
+    schema; the project-level files
     (``saga_project.yml``, ``packages.yml``, ``profiles.yml``) map to their
     fixed schemas.
 
@@ -228,7 +230,8 @@ def link_config_schemas(
                     continue
                 config_path = config.identifier
                 pipeline_group = config.pipeline_name.split("__", 1)[0]
-                schema_filename = schema_filename_for_adapter(
+                schema_filename = schema_filename_for_config(
+                    config.config_dict,
                     config.adapter,
                     pipeline_group=pipeline_group,
                     config_path=config_path,

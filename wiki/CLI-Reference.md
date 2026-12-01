@@ -561,7 +561,7 @@ Writes two files to the current directory for AI coding assistants (Claude Code,
 | File | Contents |
 |------|----------|
 | `saga_ai_context.md` | Framework patterns and pipeline implementation guidance: how to write an adapter, the methods to override, the CLI and the conventions. Shipped with the package. |
-| `saga_config_reference.md` | Every adapter available in this project and every config key each one accepts, with description, default and allowed values. Generated from the installed dlt-saga version and the project's own adapter packages (`packages.yml` and installed packages), so it also covers your adapters. Shared keys are listed once, and an adapter that extends another lists only the keys it adds. It also lists the keys of `saga_project.yml`, `profiles.yml` (per destination type) and `packages.yml`, and every `saga` command with its arguments and options. |
+| `saga_config_reference.md` | Every adapter available in this project and every config key each one accepts, with description, default and allowed values. Generated from the installed dlt-saga version and the project's own adapter packages (`packages.yml` and installed packages), so it also covers your adapters. Shared keys are listed once, and an adapter that extends another lists only the keys it adds. The keys of a historize-only config (no adapter) have their own section. It also lists the keys of `saga_project.yml`, `profiles.yml` (per destination type) and `packages.yml`, and every `saga` command with its arguments and options. |
 
 The reference is what an assistant should consult to find out whether something is already supported, instead of reading the dlt-saga source. It holds the same keys as the JSON schemas from `saga generate-schemas`, in a form short enough to read. Commit both files.
 
@@ -608,6 +608,8 @@ saga generate-schemas [OPTIONS]
 | `--sync` | off | Delete every other `.json` file in the output directory, such as schemas left behind by a removed adapter or a renamed config class. Skipped if any schema fails to generate |
 
 Schema files are named after the config class: `ApiConfig` → `api_config.json`. Classes from a package namespace (`packages.yml` or an entry point) are prefixed with the namespace, e.g. `local__my_source_config.json`, so packages can't overwrite each other's schemas. Two classes that would still share a file (same class name in one namespace) fail the command instead of one silently replacing the other.
+
+A config file is linked to the schema of its adapter. A config with `write_disposition: historize` has no adapter and is linked to `historize_only_config.json`.
 
 ---
 

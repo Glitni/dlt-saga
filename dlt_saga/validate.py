@@ -18,6 +18,7 @@ import types
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional, Type
 
+from dlt_saga.historize.historize_only import HistorizeOnlyConfig, is_historize_only
 from dlt_saga.pipeline_config import ConfigSource, PipelineConfig
 from dlt_saga.pipeline_config.base_config import (
     DEFAULT_WRITE_DISPOSITION,
@@ -187,6 +188,14 @@ def _validate_source_config(config: PipelineConfig, result: ValidationResult):
         result.errors.append(f"Source config error: {e}")
 
 
+def _validate_historize_only_config(config: PipelineConfig, result: ValidationResult):
+    """Check the source keys of a historize-only pipeline."""
+    try:
+        HistorizeOnlyConfig.from_dict(config.config_dict)
+    except (ValueError, TypeError) as e:
+        result.errors.append(f"Source config error: {e}")
+
+
 def _validate_historize_config(config: PipelineConfig, result: ValidationResult):
     """Validate historize config when historize is enabled."""
     if not config.historize_enabled:
@@ -206,7 +215,7 @@ def _validate_historize_config(config: PipelineConfig, result: ValidationResult)
         hist_config = HistorizeConfig.from_dict(
             historize_dict, top_level_pk, top_level_nullable
         )
-        hist_config.validate(config.config_dict)
+        hist_config.validate()
     except (ValueError, TypeError) as e:
         result.errors.append(f"Historize config error: {e}")
 
@@ -328,11 +337,13 @@ def validate_pipeline_config(config: PipelineConfig) -> ValidationResult:
     result = ValidationResult(pipeline_name=config.pipeline_name)
 
     _validate_write_disposition(config, result)
-    # Historize-only pipelines (write_disposition: "historize") have no ingest step,
-    # so there is no source adapter/config to resolve — skip those checks for them.
-    # Compared against the raw string rather than `ingest_enabled`, which would also
-    # short-circuit for invalid/unknown values and mask their adapter errors.
-    if config.raw_write_disposition != "historize":
+    # A historize-only pipeline has no ingest step, so no adapter to resolve:
+    # its source keys are checked against their own config class. Decided on the
+    # raw string rather than `ingest_enabled`, which is also False for an
+    # invalid value and would mask its adapter errors.
+    if is_historize_only(config.config_dict):
+        _validate_historize_only_config(config, result)
+    else:
         _validate_adapter(config, result)
         _validate_source_config(config, result)
     _validate_historize_config(config, result)

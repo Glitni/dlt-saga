@@ -345,6 +345,53 @@ class TestSchemaFilenameForAdapter:
                 f"{adapter} -> {filename} was not generated"
             )
 
+    def test_historize_only_config_resolves_without_an_adapter(self):
+        from dlt_saga.utility.generate_schemas import schema_filename_for_config
+
+        filename = schema_filename_for_config({"write_disposition": "historize"}, None)
+
+        assert filename == "historize_only_config.json"
+
+    def test_historize_only_wins_over_an_adapter_the_folder_implies(self):
+        from dlt_saga.utility.generate_schemas import schema_filename_for_config
+
+        filename = schema_filename_for_config(
+            {"write_disposition": "historize"}, None, pipeline_group="filesystem"
+        )
+
+        assert filename == "historize_only_config.json"
+
+    def test_ingesting_config_resolves_by_adapter(self):
+        from dlt_saga.utility.generate_schemas import schema_filename_for_config
+
+        filename = schema_filename_for_config(
+            {"write_disposition": "append+historize"}, "dlt_saga.api"
+        )
+
+        assert filename == "api_config.json"
+
+    def test_historize_only_schema_is_generated(self, tmp_path):
+        import json
+
+        from dlt_saga.utility.generate_schemas import generate_schemas
+
+        generate_schemas(tmp_path)
+        schema = json.loads(
+            (tmp_path / "historize_only_config.json").read_text(encoding="utf-8")
+        )
+
+        for key in (
+            "source_database",
+            "source_schema",
+            "source_table",
+            "write_disposition",
+            "primary_key",
+            "historize",
+            "tags",
+        ):
+            assert key in schema["properties"]
+        assert "source_table" in schema["properties"]["dev"]["properties"]
+
 
 @pytest.mark.unit
 class TestGenerateSchemasOutput:

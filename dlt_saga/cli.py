@@ -1933,7 +1933,7 @@ def generate_schemas_cmd(
 
 
 def _link_config_schemas(output_dir: Path) -> None:
-    """Match each config file to its adapter's schema; print a summary."""
+    """Match each config file to its schema; print a summary."""
     from dlt_saga.utility.link_schemas import link_config_schemas
 
     print("Linking config files to their schemas...")

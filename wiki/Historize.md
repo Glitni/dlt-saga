@@ -845,6 +845,14 @@ historize:
 
 `source_database`, `source_schema`, and `source_table` are top-level fields pointing to the raw source table already present in the destination.
 
+| Key | Default | Description |
+|-----|---------|-------------|
+| `source_table` | the pipeline's own table name | Table to historize |
+| `source_schema` | the pipeline's own schema | Schema (dataset) of that table. Required when `source_table` is set |
+| `source_database` | the destination's own | Database (project or catalog) of that table |
+
+A historize-only config needs no `adapter`. `saga generate-schemas` links it to its own schema, `historize_only_config.json`, which holds these three keys next to the shared and table keys. With an ingest step (`append+historize` and the like) the source is always the ingested table, and the three keys are left to the adapter.
+
 ---
 
 ## State tracking

@@ -6,6 +6,7 @@ from dataclasses import fields
 import pytest
 
 from dlt_saga.historize.config import HistorizeConfig
+from dlt_saga.historize.historize_only import HistorizeOnlyConfig
 from dlt_saga.packages import PackagesConfig
 from dlt_saga.pipelines.base_config import BaseConfig
 from dlt_saga.pipelines.registry import discover_implementations
@@ -63,6 +64,15 @@ class TestConfigReference:
         assert "- `write_disposition`" in _section(
             reference, "Load and table keys (every adapter)"
         )
+
+    def test_historize_only_keys_are_listed(self, reference):
+        section = _section(
+            reference, "Historize-only configs (`write_disposition: historize`)"
+        )
+
+        for key in ("source_database", "source_schema", "source_table"):
+            assert f"- `{key}`: " in section
+        assert "- `tags`" not in section  # shared, listed once above
 
     def test_adapter_lists_its_own_keys_with_details(self, reference):
         api = _section(reference, "`dlt_saga.api`")
@@ -280,7 +290,14 @@ class TestEveryConfigKeyIsDescribed:
 
     @pytest.mark.parametrize(
         "config_class",
-        [BaseConfig, TargetConfig, HistorizeConfig, SagaProjectConfig, PackagesConfig],
+        [
+            BaseConfig,
+            TargetConfig,
+            HistorizeConfig,
+            HistorizeOnlyConfig,
+            SagaProjectConfig,
+            PackagesConfig,
+        ],
     )
     def test_shared_config_classes(self, config_class):
         assert _undescribed(config_class) == []
