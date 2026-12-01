@@ -78,9 +78,13 @@ class TestFullReprocessWithPseudoSnapshotColumn:
     def test_neither_name_reaches_the_target(self):
         # The SCD2 projection lists its output columns explicitly, so the alias
         # stays inside the CTE plumbing.
-        insert = self.sql[self.sql.index("INSERT INTO") :]
-        assert SNAPSHOT_ALIAS not in insert
-        assert PSEUDO not in insert
+        insert_columns = self.sql[
+            self.sql.index("INSERT INTO") : self.sql.index("WITH")
+        ]
+        final_select = self.sql[self.sql.rindex("\nSELECT ") :]
+        for written in (insert_columns, final_select):
+            assert SNAPSHOT_ALIAS not in written
+            assert PSEUDO not in written
 
 
 @pytest.mark.unit

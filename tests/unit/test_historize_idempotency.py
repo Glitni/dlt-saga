@@ -63,6 +63,17 @@ class TestRollbackPrefixToggle:
         # Temp table is re-run-safe regardless of the prefix toggle.
         assert "CREATE OR REPLACE TEMP TABLE _historize_incremental" in sql
 
+    def test_script_ends_with_counts_from_the_staged_rows(self):
+        sql = _builder().build_incremental_sql(
+            ["a", "b"],
+            new_snapshots=["2024-01-02"],
+            last_historized_snapshot="2024-01-01",
+        )
+        counts = sql[sql.rindex("\nSELECT") :]
+        assert "AS new_or_changed_rows" in counts
+        assert "AS deleted_rows\nFROM _historize_incremental;" in counts
+        assert "proj.ds.tgt" not in counts
+
     def test_prefix_present_when_enabled(self):
         sql = _builder().build_incremental_sql(
             ["a", "b"],

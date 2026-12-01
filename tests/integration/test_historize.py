@@ -97,6 +97,19 @@ class TestFullReprocess:
             deleted_rows=1,
         )
 
+    def test_stats_without_deletion_tracking(self, duckdb_destination):
+        """The count is what the statement wrote; no deletion marker is among it."""
+        result = run_historize(
+            duckdb_destination,
+            [SNAPSHOT_1, SNAPSHOT_2, SNAPSHOT_3],
+            track_deletions=False,
+        )
+
+        written = len(query_historized(duckdb_destination))
+        assert written > 0
+        assert result["new_or_changed_rows"] == written
+        assert result["deleted_rows"] == 0
+
 
 class TestEmptySource:
     """An empty/fully-filtered source must not crash or poison state (#2)."""
@@ -253,7 +266,7 @@ class TestFullReprocessSnapshotOrdering:
             # Simulate a newer snapshot landing right after the reprocess read.
             # With the old ordering the subsequent max read would pick it up and
             # record it as the baseline though it was never processed.
-            if not injected["done"] and "_historize_result" in sql:
+            if not injected["done"] and "Full Reprocess Historization" in sql:
                 injected["done"] = True
                 seed_raw_table(duckdb_destination, [SNAPSHOT_3])  # 2026-01-03
             return result
@@ -275,7 +288,6 @@ class TestFullReprocessSnapshotOrdering:
 
         # A subsequent incremental run picks up the snapshot that arrived mid-run
         # (it is > the recorded baseline), rather than skipping it forever.
-        duckdb_destination.connection.execute("DROP TABLE IF EXISTS _historize_result")
         r2 = make_historize_runner(duckdb_destination, full_refresh=False).run()
         assert r2["status"] == "completed"
         assert r2["mode"] == "incremental"

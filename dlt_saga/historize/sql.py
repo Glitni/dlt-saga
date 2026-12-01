@@ -817,6 +817,11 @@ snapshot_sequence AS (
         3. Detect all gaps and deletions
         4. INSERT into historized table (table recreated beforehand)
 
+        One statement: the result has a single consumer, so staging it first
+        would write and read the whole history a second time. Columns are
+        inserted by name, since the target may have been created with its
+        value columns in another order.
+
         Args:
             value_columns: Non-PK columns to carry into the historized table.
             snapshot_upper_bound: When set, every source read is bounded to
@@ -878,7 +883,7 @@ INNER JOIN deduped del_src ON {pk_join_del}
 -- Full Reprocess Historization
 -- Transforms all raw snapshot data into SCD2 format
 
-CREATE OR REPLACE TEMP TABLE _historize_result AS
+INSERT INTO {tgt} ({all_columns_sql})
 WITH
 {self._snapshot_sequence_ctes(self._snap_src, f"{src}{filter_where_clause(source_filter)}")}-- Hash value columns for change detection
 hashed AS (
@@ -933,13 +938,14 @@ scd2 AS (
     c.{q_snapshot} AS {self.valid_from},
     {self._build_scd2_columns_sql(pk_cols, snapshot_col)}
   FROM changes_with_next c
-)
-SELECT * FROM scd2
-{deletion_union};
+),
 
--- Insert into historized table (explicit column list — name-aligned).
-INSERT INTO {tgt} ({all_columns_sql})
-SELECT {all_columns_sql} FROM _historize_result;
+-- Change rows and deletion markers, under the change rows' column names.
+historized AS (
+  SELECT * FROM scd2
+  {deletion_union}
+)
+SELECT {all_columns_sql} FROM historized
 """
 
     def _disappearance_ctes(self, snapshot_expr: str, from_clause: str) -> str:
@@ -1017,6 +1023,12 @@ disappearances AS (
         3. Detect changes via LAG() comparison (reference provides baseline)
         4. Detect deletions
         5. MERGE existing active records, INSERT new changes
+        6. Select the number of rows written, and of those, deletion markers
+
+        The new records are staged because two statements read them (the MERGE
+        and the INSERT). The counts come from the staged rows too, which are
+        exactly what was inserted; counting them in the target would read it
+        once more per run.
 
         Args:
             rollback_prefix: When True, prepend a re-entrancy rollback (DELETE +
@@ -1219,6 +1231,12 @@ WHEN MATCHED THEN
 -- the insert aligns by name against a target created in an earlier run.
 INSERT INTO {tgt} ({all_columns_sql})
 SELECT {all_columns_sql} FROM _historize_incremental;
+
+-- What the run wrote, counted from the staged rows rather than the target.
+SELECT
+  SUM(CASE WHEN {self.is_deleted} THEN 0 ELSE 1 END) AS new_or_changed_rows,
+  SUM(CASE WHEN {self.is_deleted} THEN 1 ELSE 0 END) AS deleted_rows
+FROM _historize_incremental;
 
 """
 
@@ -1468,6 +1486,15 @@ deletion_rows AS (
 
 """
 
+    @property
+    def scd1_reports_own_counts(self) -> bool:
+        """Whether :meth:`build_scd1_sql` returns a script ending in a counts row.
+
+        Otherwise it is a single DML statement whose affected-row count is the
+        number of versions written.
+        """
+        return bool(self.config.track_deletions)
+
     def build_scd1_sql(
         self,
         value_columns: List[str],
@@ -1505,8 +1532,13 @@ deletion_rows AS (
         the final statement that applies the winners, so a crashed-then-retried
         run converges without the rollback scd2 needs.
 
-        The script ends by selecting the number of rows written (and of those,
-        deletions), which the runner reads as the run's stats.
+        Without ``track_deletions`` it is one INSERT or MERGE reading the
+        winners inline, and the runner takes the number written from the
+        statement's own result (``Destination.execute_dml``). With it, a run
+        reports two numbers (versions written, and how many of them are
+        deletions), which one statement's affected-row count can't tell apart:
+        the winners are staged, applied, and counted from the staged rows by a
+        final SELECT (see :attr:`scd1_reports_own_counts`).
 
         Args:
             value_columns: Non-PK columns carried into the target.
@@ -1546,11 +1578,13 @@ deletion_rows AS (
             "\n  UNION ALL\n  SELECT * FROM deletion_rows" if deletions else ""
         )
 
+        # What the winners are applied from: the staged result when the script
+        # also counts it, else the query itself.
+        insert_head = f"INSERT INTO {tgt} ({all_cols_sql})"
         if target_is_empty:
             stored_ctes = ""
             stored_union = ""
-            apply_sql = f"""INSERT INTO {tgt} ({all_cols_sql})
-SELECT {all_cols_sql} FROM _historize_scd1;"""
+            merge_head = merge_tail = ""
         else:
             target_cols = ", ".join(f"t.{self._q(c)}" for c in all_cols)
             if deletions:
@@ -1584,15 +1618,15 @@ stored AS (
                 for c in list(value_columns) + system_cols
             )
             insert_values = ", ".join(f"n.{self._q(c)}" for c in all_cols)
-            apply_sql = f"""MERGE INTO {tgt} t
-USING _historize_scd1 n
+            merge_head = f"MERGE INTO {tgt} t\nUSING "
+            merge_tail = f""" n
 ON {self._pk_join("t", "n")}
 WHEN MATCHED THEN
   UPDATE SET
     {update_set}
 WHEN NOT MATCHED THEN
   INSERT ({all_cols_sql})
-  VALUES ({insert_values});"""
+  VALUES ({insert_values})"""
 
         deletion_ctes = (
             self._scd1_deletion_ctes(data_cols, has_stored=not target_is_empty)
@@ -1614,12 +1648,7 @@ WHEN NOT MATCHED THEN
         rank_asc = self._scd1_rank_sql(descending=False, snapshot_ref=snapshot_ref)
         rank_desc = self._scd1_rank_sql(descending=True, snapshot_ref=snapshot_ref)
 
-        return f"""
--- SCD1 Historization
--- Keeps the latest version per key
-
-CREATE OR REPLACE TEMP TABLE _historize_scd1 AS
-WITH
+        winners_sql = f"""WITH
 -- Source rows in scope; the snapshot value becomes the version's valid_from.
 batch AS (
   SELECT {self._source_cols_sql(data_cols)}, {self._snap_src} AS {q_vf}{batch_deleted},
@@ -1681,10 +1710,27 @@ with_since AS (
 -- The winner, unless the stored row already holds its values.
 SELECT {self._qcols(data_cols)}, _saga_since AS {q_vf}{output_deleted}
 FROM with_since
-WHERE _saga_rn = 1 AND _saga_stretch_from_batch = 1;
+WHERE _saga_rn = 1 AND _saga_stretch_from_batch = 1"""
 
-{apply_sql}
+        header = "-- SCD1 Historization\n-- Keeps the latest version per key\n"
+        if not self.scd1_reports_own_counts:
+            if target_is_empty:
+                return f"\n{header}\n{insert_head}\n{winners_sql}\n"
+            return f"\n{header}\n{merge_head}(\n{winners_sql}\n){merge_tail}\n"
+
+        staged = "_historize_scd1"
+        apply_sql = (
+            f"{insert_head}\nSELECT {all_cols_sql} FROM {staged}"
+            if target_is_empty
+            else f"{merge_head}{staged}{merge_tail}"
+        )
+        return f"""
+{header}
+CREATE OR REPLACE TEMP TABLE {staged} AS
+{winners_sql};
+
+{apply_sql};
 
 SELECT {counts}
-FROM _historize_scd1;
+FROM {staged};
 """

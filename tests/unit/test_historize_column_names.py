@@ -84,8 +84,12 @@ class TestExplicitInsertColumns:
     def test_full_reprocess_insert_is_explicit(self):
         b = _make_builder()
         sql = b.build_full_reprocess_sql(value_columns=["name", "amount"])
-        assert "SELECT * FROM _historize_result" not in sql
+        assert "TEMP TABLE" not in sql
         assert "INSERT INTO proj.ds.tgt (" in sql
+        # The statement's own SELECT names the columns too, not SELECT *.
+        final_select = sql[sql.rindex("\nSELECT ") :]
+        for col in ("`id`", "`name`", "`amount`", "`_dlt_valid_from`"):
+            assert col in final_select
 
 
 @pytest.mark.unit
