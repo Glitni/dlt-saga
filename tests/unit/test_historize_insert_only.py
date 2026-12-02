@@ -156,6 +156,12 @@ class TestInsertOnlyConfig:
             )
 
 
+def _configured_layout_warning(config):
+    return config.dedup_window_layout_warning(
+        config.partition_column, config.cluster_columns
+    )
+
+
 @pytest.mark.unit
 class TestDedupWindowLayoutWarning:
     @pytest.mark.parametrize(
@@ -177,31 +183,41 @@ class TestDedupWindowLayoutWarning:
         ],
     )
     def test_layout_the_window_prunes_by_is_silent(self, layout):
-        assert _config(**layout).dedup_window_layout_warning is None
+        assert _configured_layout_warning(_config(**layout)) is None
+
+    def test_table_layout_decides_over_the_configured_one(self):
+        config = _config(dedup_window_hours=6, dedup_window_column="event_time")
+
+        assert config.dedup_window_layout_warning(None, ["event_time"]) is None
+        assert "not clustered by" in config.dedup_window_layout_warning(
+            "event_time", ["id"]
+        )
 
     def test_day_window_on_a_column_outside_the_layout_warns(self):
-        warning = _config(
-            dedup_window_days=1,
-            partition_column="event_date",
-            dedup_window_column="event_time",
-        ).dedup_window_layout_warning
+        warning = _configured_layout_warning(
+            _config(
+                dedup_window_days=1,
+                partition_column="event_date",
+                dedup_window_column="event_time",
+            )
+        )
 
         assert "not partitioned or clustered by" in warning
         assert "reads the whole table" in warning
 
     def test_hour_window_on_a_partition_column_warns(self):
-        warning = _config(
-            dedup_window_hours=6, partition_column="event_time"
-        ).dedup_window_layout_warning
+        warning = _configured_layout_warning(
+            _config(dedup_window_hours=6, partition_column="event_time")
+        )
 
         assert "not clustered by" in warning
         assert "reads whole days" in warning
         assert "or use dedup_window_days" in warning
 
     def test_hour_window_on_an_unclustered_column_warns(self):
-        warning = _config(
-            dedup_window_hours=6, dedup_window_column="event_time"
-        ).dedup_window_layout_warning
+        warning = _configured_layout_warning(
+            _config(dedup_window_hours=6, dedup_window_column="event_time")
+        )
 
         assert "reads the whole table" in warning
         assert "or use dedup_window_days" not in warning
@@ -364,12 +380,14 @@ class TestStoredSpanScope:
     def _builder(self, hours=6):
         return _builder(partition_column="event_time", dedup_window_hours=hours)
 
-    def test_batch_spans_are_widened_per_day_of_the_column(self):
+    def test_batch_spans_are_widened_per_hour_of_the_column(self):
         sql = self._builder().build_batch_spans_sql("snapshot_date = 1")
 
         assert "MIN(`event_time`) - INTERVAL 6 HOUR" in sql
         assert "MAX(`event_time`) + INTERVAL 6 HOUR" in sql
-        assert sql.endswith("GROUP BY CAST(`event_time` AS DATE)")
+        assert sql.endswith(
+            "GROUP BY CAST(`event_time` AS DATE), EXTRACT(HOUR FROM `event_time`)"
+        )
 
     def test_spans_are_inclusive_constants_on_the_target_column(self):
         scope = self._builder().build_stored_span_scope_sql(

@@ -1234,13 +1234,19 @@ class HistorizeRunner:
         default never re-lays-out a table nobody asked to change). Clustering
         is reconciled in place — spec-only, the warehouse reclusters lazily.
         Partitioning can't be, so a mismatch is reported and left for a full
-        refresh. Best-effort — never fails the historize run.
+        refresh. A dedup window is checked against the resulting layout.
+        Best-effort — never fails the historize run.
         """
         cfg = self.config
-        if cfg.partition_column is None and cfg.cluster_columns is None:
+        if (
+            cfg.partition_column is None
+            and cfg.cluster_columns is None
+            and not cfg.dedup_window_key
+        ):
             return
         # A full refresh just created the table with the configured layout.
         if self.full_refresh or not self.destination.supports_clustering_reconcile():
+            self._warn_unpruned_dedup_window(None)
             return
         try:
             layout = self.destination.get_table_layout(
@@ -1250,6 +1256,7 @@ class HistorizeRunner:
                 return
             self._check_partitioning(layout)
             self._reconcile_clustering(layout)
+            self._warn_unpruned_dedup_window(layout)
         except Exception as exc:
             self.logger.warning(
                 "Failed to reconcile layout of %s.%s: %s",
@@ -1306,6 +1313,7 @@ class HistorizeRunner:
         self.destination.set_clustering_columns(
             self.target_schema, self.target_table_name, list(desired)
         )
+        layout.cluster_columns = list(desired)
         self.logger.info(
             "Reconciled clustering on %s: %s → %s",
             self._target_display,
@@ -2086,7 +2094,6 @@ class HistorizeRunner:
         value_columns = self._discover_value_columns()
         if self.config.dedup_window_key:
             self._guard_dedup_window_column(value_columns)
-            self._warn_unpruned_dedup_window()
         value_columns = self._prepare_existing_target(needs_full, value_columns)
         timings["init"] = time.time() - init_start
 
@@ -2192,12 +2199,26 @@ class HistorizeRunner:
             )
         self.sql_builder.stored_scope_literal_keyword(self._dedup_column_type())
 
-    def _warn_unpruned_dedup_window(self) -> None:
-        """Warn when the configured layout gives the dedup window nothing to prune by."""
+    def _warn_unpruned_dedup_window(self, layout: Optional["TableLayout"]) -> None:
+        """Warn when the target's layout gives the dedup window nothing to prune by.
+
+        ``layout`` is the table's own; ``None`` judges the layout a new table
+        is created with.
+        """
         dest = self.destination
+        if not self.config.dedup_window_key:
+            return
         if not (dest.supports_partitioning() or dest.supports_clustering()):
             return
-        warning = self.config.dedup_window_layout_warning
+        if layout is None:
+            partition_column = self.config.partition_column
+            cluster_columns = self._create_cluster_columns() or []
+        else:
+            partition_column = layout.partition_column
+            cluster_columns = layout.cluster_columns
+        warning = self.config.dedup_window_layout_warning(
+            partition_column, cluster_columns
+        )
         if warning:
             self.logger.warning(f"{self.pipeline_name}: {warning}")
 

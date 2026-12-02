@@ -248,7 +248,8 @@ class HistorizeConfig:
                 "Bounds the check for whether a key is already stored by the "
                 "values of dedup_window_column (a timestamp) the processed "
                 "rows hold: only stored rows from N hours before their lowest "
-                "value to N hours after their highest are checked. A run "
+                "value to N hours after their highest are checked, per hour "
+                "of the column the rows fall in. A run "
                 "processing a short stretch of the column then checks that "
                 "stretch plus the window, not whole days, where the "
                 "historized table is laid out to prune by the column within "
@@ -721,9 +722,10 @@ class HistorizeConfig:
         """The column a dedup window bounds the stored-key check on."""
         return self.dedup_window_column or self.partition_column
 
-    @property
-    def dedup_window_layout_warning(self) -> Optional[str]:
-        """Why the configured layout can't prune by the dedup window; None when it can.
+    def dedup_window_layout_warning(
+        self, partition_column: Optional[str], cluster_columns: Optional[List[str]]
+    ) -> Optional[str]:
+        """Why a table laid out this way can't prune by the dedup window; None when it can.
 
         A window on a column the historized table isn't laid out by reads as
         much as no window and still misses the duplicates outside it. A day
@@ -733,8 +735,8 @@ class HistorizeConfig:
         key, column = self.dedup_window_key, self.dedup_column
         if not key or not column:
             return None
-        clustered = column.lower() in {c.lower() for c in self.cluster_columns or []}
-        partitioned = column.lower() == (self.partition_column or "").lower()
+        clustered = column.lower() in {c.lower() for c in cluster_columns or []}
+        partitioned = column.lower() == (partition_column or "").lower()
         if clustered or (partitioned and self.dedup_window_days is not None):
             return None
         if self.dedup_window_hours is not None:

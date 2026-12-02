@@ -219,8 +219,11 @@ def _validate_historize_config(config: PipelineConfig, result: ValidationResult)
     except (ValueError, TypeError) as e:
         result.errors.append(f"Historize config error: {e}")
         return
-    if hist_config.dedup_window_layout_warning:
-        result.warnings.append(hist_config.dedup_window_layout_warning)
+    layout_warning = hist_config.dedup_window_layout_warning(
+        hist_config.partition_column, hist_config.cluster_columns
+    )
+    if layout_warning:
+        result.warnings.append(layout_warning)
 
 
 # The keys a pipeline's own ``notifications.slack`` block may carry. The block
