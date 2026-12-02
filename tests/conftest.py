@@ -22,6 +22,21 @@ def _clear_bigquery_client_pool():
 
 
 @pytest.fixture(autouse=True)
+def _clear_process_log_context():
+    """Isolate the process-wide log context between tests.
+
+    A command binds its fields for the whole process (``bind_log_context``),
+    which in production is one invocation. A test that runs a command in
+    process would otherwise leave them on every later test's log context.
+    """
+    import dlt_saga.utility.cli.logging as cli_logging
+
+    cli_logging._process_context.clear()
+    yield
+    cli_logging._process_context.clear()
+
+
+@pytest.fixture(autouse=True)
 def _isolated_dlt_home(tmp_path_factory, monkeypatch):
     """Keep dlt's working directories out of the real ``~/.dlt``.
 

@@ -32,19 +32,13 @@ from dlt_saga.utility.job_labels import (
 
 @pytest.fixture(autouse=True)
 def _reset_state(monkeypatch):
-    """Process-wide log context and the once-per-declaration caches must not
-    leak between tests."""
-    import dlt_saga.utility.cli.logging as cli_logging
-
+    """The once-per-declaration caches must not leak between tests."""
     monkeypatch.delenv(ENV_JOB_LABELS, raising=False)
     monkeypatch.delenv("SAGA_ENVIRONMENT", raising=False)
-    cli_logging._process_context.clear()
     neutral._scalar_labels.cache_clear()
     neutral._warn_once.cache_clear()
     neutral._forwarded_labels.cache_clear()
     jl._lenient_labels.cache_clear()
-    yield
-    cli_logging._process_context.clear()
 
 
 def _target(name="prod", **destination_config):

@@ -25,7 +25,6 @@ def _isolate_logging(monkeypatch, tmp_path):
     cli_logging._log_file_path = None
     cli_logging._console_handler = None
     cli_logging._console_format = "text"
-    cli_logging._process_context.clear()
 
     dlt_logger = logging.getLogger("dlt")
     saved_dlt_handlers = list(dlt_logger.handlers)
@@ -56,7 +55,6 @@ def _isolate_logging(monkeypatch, tmp_path):
     cli_logging._log_file_path = None
     cli_logging._console_handler = None
     cli_logging._console_format = "text"
-    cli_logging._process_context.clear()
     for h in list(dlt_logger.handlers):
         dlt_logger.removeHandler(h)
     for h in saved_dlt_handlers:
