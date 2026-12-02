@@ -128,7 +128,10 @@ class HistorizeRunner:
         # relation adding historize.json_columns, bound once the source's
         # catalog types are read (see _bind_source_relation). source_table_id
         # stays the identity used in logs, state rows and messages.
+        # scan_relation is the same with only the derived columns the scans
+        # around a run read (see _scanned_column_names).
         self.source_relation = self.source_table_id
+        self.scan_relation = self.source_table_id
 
         # Target table in same schema (or override)
         target_schema = self.config.schema_name or schema
@@ -517,7 +520,7 @@ class HistorizeRunner:
         if not self.full_refresh and not is_partial and state.has_successful_run:
             discovery = self.state_manager.discover_unprocessed_snapshots(
                 state=state,
-                source_table_id=self.source_relation,
+                source_table_id=self._discovery_relation(),
                 snapshot_column=self.config.snapshot_column,
                 filter_sql=self._filter_sql,
                 primary_key=self.sql_builder.guarded_key_columns,
@@ -709,7 +712,7 @@ class HistorizeRunner:
 
         replay = self.state_manager.discover_unprocessed_snapshots(
             state=state,
-            source_table_id=self.source_relation,
+            source_table_id=self._discovery_relation(),
             snapshot_column=self.config.snapshot_column,
             filter_sql=self._filter_sql,
             primary_key=self.sql_builder.guarded_key_columns,
@@ -809,7 +812,7 @@ class HistorizeRunner:
             return None
         return self.state_manager.find_late_arrivals(
             state=state,
-            source_table_id=self.source_relation,
+            source_table_id=self.scan_relation,
             snapshot_column=cfg.snapshot_column,
             arrival_column=cfg.arrival_column,
             filter_sql=self._filter_sql,
@@ -954,15 +957,52 @@ class HistorizeRunner:
         reads the source's columns and checks that every entry reads one of
         them.
         """
+        specs = self.config.json_column_specs
         self.source_relation = build_source_relation(
             self.destination,
             self.source_table_id,
-            self.config.json_column_specs,
+            specs,
+            self._source_column_types,
+        )
+        scanned = self._scanned_column_names()
+        self.scan_relation = build_source_relation(
+            self.destination,
+            self.source_table_id,
+            [spec for spec in specs if spec.name.lower() in scanned],
             self._source_column_types,
         )
         self.sql_builder.set_source_relation(
-            self.source_relation, self._source_column_types
+            self.source_relation, self._source_column_types, self.scan_relation
         )
+
+    def _discovery_relation(self) -> str:
+        """What snapshot discovery reads: the scan relation, unless it also checks casts."""
+        if self.sql_builder.failed_cast_checks():
+            return self.source_relation
+        return self.scan_relation
+
+    def _scanned_column_names(self) -> set:
+        """Lower-cased names of the columns the scans around a run read.
+
+        Discovery, the late-row and NULL-key checks and the dedup window read
+        the snapshot, arrival, key, dedup and filter columns and nothing else.
+        They select from ``scan_relation``, which derives only the
+        ``json_columns`` among these, so they don't read the JSON behind the
+        value columns: a destination isn't relied on to leave an unreferenced
+        derived column unevaluated.
+        """
+        from dlt_saga.utility.filters import parse_filters
+
+        cfg = self.config
+        names = [
+            cfg.snapshot_column,
+            cfg.arrival_column,
+            cfg.dedup_column,
+            *(cfg.primary_key or []),
+            *(cfg.merge_key or []),
+            *(spec.column for spec in parse_filters(cfg.filters) or []),
+        ]
+        return {name.lower() for name in names if name}
 
     def _guard_json_columns(self) -> None:
         """Refuse ``json_columns`` that don't fit the source table.
@@ -1091,7 +1131,7 @@ class HistorizeRunner:
         base_where = f"{q_snapshot} < TIMESTAMP '{safe_min}'"
         sql = f"""
             SELECT {cast_expr} AS baseline_snapshot
-            FROM {self.source_relation}
+            FROM {self.scan_relation}
             WHERE {and_filter(self._filter_sql, base_where)}
         """
         rows = list(self.destination.execute_sql(sql, self.schema))
@@ -1772,7 +1812,7 @@ class HistorizeRunner:
         cast_max = self.destination.cast_to_string(f"MAX({q_snapshot})")
         max_sql = (
             f"SELECT {cast_max} AS last_snapshot "
-            f"FROM {self.source_relation}{filter_where_clause(self._filter_sql)}"
+            f"FROM {self.scan_relation}{filter_where_clause(self._filter_sql)}"
         )
         max_rows = list(self.destination.execute_sql(max_sql, self.schema))
         return max_rows[0].last_snapshot if max_rows else None
@@ -2136,7 +2176,7 @@ class HistorizeRunner:
         """Snapshots to process with their row counts, plus the key/cast checks."""
         return self.state_manager.discover_unprocessed_snapshots(
             state=state,
-            source_table_id=self.source_relation,
+            source_table_id=self._discovery_relation(),
             snapshot_column=self.config.snapshot_column,
             filter_sql=self._filter_sql,
             primary_key=self.sql_builder.guarded_key_columns,
@@ -2515,6 +2555,7 @@ class HistorizeRunner:
                 filter_sql=self._filter_sql,
                 source_relation=self.source_relation,
                 source_column_types=self._source_column_types,
+                scan_relation=self.scan_relation,
             )
             # The clone has every column the target has, so the staging read
             # must project the ones the source no longer delivers the same way
@@ -2708,7 +2749,7 @@ class HistorizeRunner:
             - effective_from_date_str: ISO timestamp string (format: YYYY-MM-DD HH:MM:SS)
             - was_clamped: True if historize_from was adjusted to min_raw_snapshot
         """
-        src = self.source_relation
+        src = self.scan_relation
         snapshot_col = self.destination.quote_identifier(self.config.snapshot_column)
         target_schema = self.config.schema_name or self.schema
 
@@ -2755,7 +2796,7 @@ class HistorizeRunner:
             - snapshots_list: Chronologically ordered list of snapshot values >= boundary
             - lag_reference: Last snapshot value before the boundary, or None
         """
-        src = self.source_relation
+        src = self.scan_relation
         snapshot_col = self.destination.quote_identifier(self.config.snapshot_column)
         cast_expr = self.destination.cast_to_string(snapshot_col)
         safe_date = self.destination.escape_string_literal(effective_from_date)

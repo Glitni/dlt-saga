@@ -9,7 +9,16 @@ import re
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
 from datetime import datetime
-from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional, Tuple
+from typing import (
+    TYPE_CHECKING,
+    Any,
+    Callable,
+    Dict,
+    List,
+    Optional,
+    Sequence,
+    Tuple,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -583,6 +592,11 @@ class Destination(ABC):
         """
         escaped = name.replace('"', '""')
         return f'"{escaped}"'
+
+    def select_all_except(self, columns: Sequence[str]) -> str:
+        """Return the select-list item for every column of a relation but ``columns``."""
+        excluded = ", ".join(self.quote_identifier(col) for col in columns)
+        return f"* EXCEPT ({excluded})"
 
     def escape_string_literal(self, value: str) -> str:
         """Escape a string for safe interpolation into a single-quoted SQL literal.

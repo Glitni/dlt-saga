@@ -404,8 +404,9 @@ historize:
   # usable as primary_key/order_by/partition_column/filters like any column.
   # column and path are required; data_type defaults to text, which holds the
   # value as text (an object or array as its JSON text). bigint, double, bool,
-  # timestamp and date convert that text (unconvertible values become NULL, with
-  # a warning); json keeps the value as a JSON document (a value column only —
+  # timestamp and date convert that text (unconvertible values become NULL;
+  # detect_failed_casts: true warns about them, at the cost of reading the JSON
+  # columns twice); json keeps the value as a JSON document (a value column only —
   # not a key, snapshot, order_by, partition/cluster or path-less filter column).
   # json_columns:
   #   event_time: { column: payload, path: eventTime, data_type: timestamp }

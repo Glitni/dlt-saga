@@ -15,7 +15,12 @@ from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 
 from dlt_saga.destinations.base import MaterializationHints
 from dlt_saga.historize.config import HistorizeConfig, JsonColumn
-from dlt_saga.utility.filters import and_filter, filter_where_clause
+from dlt_saga.utility.filters import (
+    ElementSelector,
+    JsonPath,
+    and_filter,
+    filter_where_clause,
+)
 from dlt_saga.utility.system_columns import HISTORIZE_SYSTEM_COLUMNS, SNAPSHOT_ALIAS
 
 logger = logging.getLogger(__name__)
@@ -125,38 +130,93 @@ def failed_cast_alias(index: int) -> str:
     return f"_cast_fail_{index}"
 
 
-def json_column_text(destination: Any, spec: JsonColumn, column_type: str) -> str:
+SelectedElements = Mapping[Tuple[str, JsonPath], str]
+
+
+def _split_at_first_selector(path: JsonPath) -> Optional[Tuple[JsonPath, JsonPath]]:
+    """``(path through its first selector, the rest)``; None for a path of keys."""
+    for position, segment in enumerate(path):
+        if isinstance(segment, ElementSelector):
+            return path[: position + 1], path[position + 1 :]
+    return None
+
+
+def selected_elements(
+    json_columns: Sequence[JsonColumn],
+) -> Dict[Tuple[str, JsonPath], str]:
+    """Name a column for each distinct array element the entries select.
+
+    Keyed by source column and path through the first selector, in order of
+    first use. Entries reading several fields of one element share its
+    column, so the array is searched once per row rather than once per entry.
+    """
+    elements: Dict[Tuple[str, JsonPath], str] = {}
+    for spec in json_columns:
+        split = _split_at_first_selector(spec.path)
+        if split is not None:
+            elements.setdefault((spec.column, split[0]), f"_saga_sel{len(elements)}")
+    return elements
+
+
+def _json_column_source(
+    destination: Any, spec: JsonColumn, elements: Optional[SelectedElements]
+) -> Tuple[str, JsonPath]:
+    """``(SQL holding the JSON, path to read in it)`` for one entry.
+
+    The source column and the whole path, or with ``elements`` the column of
+    the element the entry selects and the path inside it.
+    """
+    split = _split_at_first_selector(spec.path) if elements else None
+    if split is None or elements is None:
+        return destination.quote_identifier(spec.column), spec.path
+    return destination.quote_identifier(elements[(spec.column, split[0])]), split[1]
+
+
+def json_column_text(
+    destination: Any,
+    spec: JsonColumn,
+    column_type: str,
+    elements: Optional[SelectedElements] = None,
+) -> str:
     """SQL for the value a ``json_columns`` entry reads, as text.
 
     What a scalar entry converts (:meth:`Destination.json_extract_text`);
     ``column_type`` is the source column's catalog type, which decides how
-    the destination reads it.
+    the destination reads it. ``elements`` names the selected-element columns
+    available where the expression is used (see :func:`selected_elements`).
     """
+    column_sql, path = _json_column_source(destination, spec, elements)
     return destination.json_path_expression(
-        destination.quote_identifier(spec.column),
-        spec.path,
+        column_sql,
+        path,
         lambda value_sql, keys: destination.json_extract_text(
             value_sql, keys, column_type
         ),
     )
 
 
-def json_column_expression(destination: Any, spec: JsonColumn, column_type: str) -> str:
+def json_column_expression(
+    destination: Any,
+    spec: JsonColumn,
+    column_type: str,
+    elements: Optional[SelectedElements] = None,
+) -> str:
     """SQL for one ``json_columns`` entry, in its declared type.
 
     A ``json`` entry is the value kept as a JSON document; any other entry
     is the value's text converted to the declared type.
     """
     if spec.is_document:
+        column_sql, path = _json_column_source(destination, spec, elements)
         return destination.json_path_expression(
-            destination.quote_identifier(spec.column),
-            spec.path,
+            column_sql,
+            path,
             lambda value_sql, keys: destination.json_extract_document(
                 value_sql, keys, column_type
             ),
         )
     return destination.safe_cast(
-        json_column_text(destination, spec, column_type), spec.data_type
+        json_column_text(destination, spec, column_type, elements), spec.data_type
     )
 
 
@@ -177,17 +237,39 @@ def build_source_relation(
     type; an entry's expression depends on whether the column it reads is
     JSON-typed or a string, so it is required with ``json_columns``.
 
+    An array element several entries select is picked once, in an inner
+    subquery, and the entries read their fields from it; its column is left
+    out of the relation's own.
+
     Unaliased: every supported destination accepts a derived table without
     one, and read sites append their own WHERE.
     """
     if not json_columns:
         return source_table_id
+    elements = selected_elements(json_columns)
     derived = ",\n    ".join(
-        f"{json_column_expression(destination, spec, _column_type(column_types, spec))}"
-        f" AS {destination.quote_identifier(spec.name)}"
+        json_column_expression(
+            destination, spec, _column_type(column_types, spec), elements
+        )
+        + f" AS {destination.quote_identifier(spec.name)}"
         for spec in json_columns
     )
-    return f"(\n  SELECT *,\n    {derived}\n  FROM {source_table_id}\n)"
+    if not elements:
+        return f"(\n  SELECT *,\n    {derived}\n  FROM {source_table_id}\n)"
+    selections = ",\n      ".join(
+        destination.json_path_expression(
+            destination.quote_identifier(column),
+            path,
+            lambda value_sql, keys: value_sql,
+        )
+        + f" AS {destination.quote_identifier(name)}"
+        for (column, path), name in elements.items()
+    )
+    star = destination.select_all_except(list(elements.values()))
+    return (
+        f"(\n  SELECT {star},\n    {derived}\n  FROM (\n    SELECT *,\n"
+        f"      {selections}\n    FROM {source_table_id}\n  )\n)"
+    )
 
 
 def _column_type(column_types: Optional[Mapping[str, str]], spec: JsonColumn) -> str:
@@ -230,14 +312,18 @@ class HistorizeSqlBuilder:
         filter_sql: Optional[str] = None,
         source_relation: Optional[str] = None,
         source_column_types: Optional[Mapping[str, str]] = None,
+        scan_relation: Optional[str] = None,
     ):
         self.config = config
         self.destination = destination
         self.source_table_id = source_table_id
         # What every source read selects from: the table itself, or the derived
         # relation adding json_columns (see build_source_relation), and the
-        # source's catalog types the relation was built with.
+        # source's catalog types the relation was built with. Reads of only
+        # the snapshot, key, dedup and filter columns select from
+        # scan_relation, which derives no more than those.
         self.source_relation = source_relation or source_table_id
+        self.scan_relation = scan_relation or self.source_relation
         self.source_column_types: Dict[str, str] = dict(source_column_types or {})
         self.target_table_id = target_table_id
         self.primary_key = primary_key
@@ -286,15 +372,21 @@ class HistorizeSqlBuilder:
         self._reshaped_source_columns: Dict[str, str] = {}
 
     def set_source_relation(
-        self, source_relation: str, source_column_types: Mapping[str, str]
+        self,
+        source_relation: str,
+        source_column_types: Mapping[str, str],
+        scan_relation: Optional[str] = None,
     ) -> None:
         """Bind the relation every source read selects from.
 
         The runner builds it once the source's catalog types are known, since
         a ``json_columns`` expression depends on the type of the column it
         reads; ``source_column_types`` is kept for the conversion checks.
+        ``scan_relation`` is what reads of only the snapshot, key, dedup and
+        filter columns select from; the same relation when not given.
         """
         self.source_relation = source_relation
+        self.scan_relation = scan_relation or source_relation
         self.source_column_types = dict(source_column_types)
 
     def set_absent_source_columns(self, columns: Dict[str, str]) -> None:
@@ -557,7 +649,7 @@ snapshot_sequence AS (
             dataset: Dataset/schema where the affected-keys table will be created.
         """
         tgt = self.target_table_id
-        src = self.source_relation
+        src = self.scan_relation
         q_snapshot = self._snap_src
         safe_date = self.destination.escape_string_literal(effective_from_date)
 
@@ -764,7 +856,7 @@ snapshot_sequence AS (
         where = and_filter(self.filter_sql, f"({any_null})")
         if scope_sql:
             where = f"{where} AND ({scope_sql})"
-        return f"SELECT {flags} FROM {self.source_relation} WHERE {where} LIMIT 1"
+        return f"SELECT {flags} FROM {self.scan_relation} WHERE {where} LIMIT 1"
 
     def failed_cast_checks(self) -> List[Tuple[str, str]]:
         """``(json column name, condition)`` per converted ``json_columns`` entry.
@@ -772,8 +864,11 @@ snapshot_sequence AS (
         The condition holds on a row of the source relation where the path held
         a value that didn't convert to the declared type. ``text`` and ``json``
         keep the value as it is, so they never fail and get no check; empty
-        when nothing is converted.
+        when nothing is converted, and unless ``detect_failed_casts`` is on,
+        since evaluating them reads the JSON columns of every row checked.
         """
+        if not self.config.detect_failed_casts:
+            return []
         checks = []
         for spec in self.config.json_column_specs:
             if spec.data_type == "text" or spec.is_document:
@@ -1279,7 +1374,7 @@ FROM _historize_incremental;
         day = f"CAST({self._q(self.config.dedup_column)} AS DATE)"
         return (
             f"SELECT DISTINCT {self.destination.cast_to_string(day)} AS batch_day "
-            f"FROM {self.source_relation} WHERE {source_filter}"
+            f"FROM {self.scan_relation} WHERE {source_filter}"
         )
 
     def build_stored_scope_sql(
@@ -1330,7 +1425,7 @@ FROM _historize_incremental;
         end = self.destination.cast_to_string(f"MAX({col}) + INTERVAL {hours} HOUR")
         return (
             f"SELECT {start} AS span_start, {end} AS span_end "
-            f"FROM {self.source_relation} WHERE {source_filter} "
+            f"FROM {self.scan_relation} WHERE {source_filter} "
             f"GROUP BY CAST({col} AS DATE), EXTRACT(HOUR FROM {col})"
         )
 

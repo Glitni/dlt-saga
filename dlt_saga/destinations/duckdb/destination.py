@@ -9,7 +9,7 @@ import re
 import threading
 import uuid
 from datetime import datetime
-from typing import TYPE_CHECKING, Any, Dict, List, Optional, Tuple
+from typing import TYPE_CHECKING, Any, Dict, List, Optional, Sequence, Tuple
 
 if TYPE_CHECKING:
     from dlt_saga.historize.column_types import ColumnType
@@ -484,6 +484,10 @@ class DuckDBDestination(Destination):
         if self.normalize_type_name(column_type) == "TIMESTAMPTZ":
             return "TIMESTAMPTZ"
         return super().temporal_literal_keyword(column_type)
+
+    def select_all_except(self, columns: Sequence[str]) -> str:
+        excluded = ", ".join(self.quote_identifier(col) for col in columns)
+        return f"* EXCLUDE ({excluded})"
 
     def _render_regex_match(self, col_sql: str, pattern: str) -> str:
         # SIMILAR TO must match the whole value; a filter's regex is a search.

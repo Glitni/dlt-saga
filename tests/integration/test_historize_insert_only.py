@@ -286,7 +286,7 @@ class TestInsertOnlyLateRows:
             ingested_at="2100-01-01 00:00",
         )
         with caplog.at_level("WARNING"):
-            _run(dest, json_columns=json_columns)
+            _run(dest, json_columns=json_columns, detect_failed_casts=True)
 
         assert "json_columns 'amount' has values" in caplog.text
         assert [row["amount"] for row in _target(dest)] == [5, None]

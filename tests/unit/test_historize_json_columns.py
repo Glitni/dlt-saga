@@ -392,7 +392,7 @@ class TestSourceRelation:
         """The runner binds the relation once the catalog types are read."""
         dest = _stub_destination()
         builder = HistorizeSqlBuilder(
-            config=_config(json_columns=_SPECS),
+            config=_config(json_columns=_SPECS, detect_failed_casts=True),
             destination=dest,
             source_table_id="proj.ds.src",
             target_table_id="proj.ds.tgt",
@@ -461,9 +461,47 @@ class TestSourceRelation:
             ("identity", "JSON"),
         ]
 
+    def test_entries_sharing_an_element_select_it_once(self):
+        pytest.importorskip("google.cloud.bigquery")
+        from dlt_saga.destinations.bigquery.destination import BigQueryDestination
+
+        dest = BigQueryDestination.__new__(BigQueryDestination)
+        dest.config = MagicMock()
+        article = {"path": "schema", "op": "matches", "value": "^vendor/article/"}
+        page = {"path": "schema", "value": "vendor/page/1"}
+        config = _config(
+            json_columns={
+                "article_id": {"column": "payload", "path": ["data", article, "id"]},
+                "words": {
+                    "column": "payload",
+                    "path": ["data", article, "words"],
+                    "data_type": "bigint",
+                },
+                "url": {"column": "payload", "path": ["data", page, "url"]},
+                "user_id": {"column": "payload", "path": "user_id"},
+            }
+        )
+
+        relation = build_source_relation(
+            dest, "proj.ds.src", config.json_column_specs, _TYPES
+        )
+
+        assert relation.count("UNNEST(") == 2
+        assert "SELECT * EXCEPT (`_saga_sel0`, `_saga_sel1`)," in relation
+        assert "JSON_VALUE(`_saga_sel0`, '$.id')" in relation
+        assert "JSON_VALUE(`_saga_sel0`, '$.words')" in relation
+        assert "JSON_VALUE(`_saga_sel1`, '$.url')" in relation
+        assert "JSON_VALUE(`payload`, '$.user_id')" in relation
+        assert relation.endswith("FROM proj.ds.src\n  )\n)")
+
+    def test_failed_casts_are_not_checked_unless_asked_for(self):
+        builder = _builder(_config(json_columns=_SPECS))
+        assert builder.failed_cast_checks() == []
+        assert builder.build_failed_cast_probe_sql() is None
+
     def test_failed_cast_checks_skip_text_and_json(self):
         checks = _builder(
-            _config(json_columns={**_SPECS, **_DOCUMENT})
+            _config(json_columns={**_SPECS, **_DOCUMENT}, detect_failed_casts=True)
         ).failed_cast_checks()
         assert checks == [
             (
@@ -474,14 +512,14 @@ class TestSourceRelation:
         ]
 
     def test_failed_cast_probe(self):
-        builder = _builder(_config(json_columns=_SPECS))
+        builder = _builder(_config(json_columns=_SPECS, detect_failed_casts=True))
         sql = builder.build_failed_cast_probe_sql()
         assert "MAX(CASE WHEN (TEXT(`payload`, eventTime, STRING) IS NOT NULL" in sql
         assert "AS _cast_fail_0" in sql
         assert "FROM (\n  SELECT *," in sql
 
     def test_failed_cast_probe_bounded_by_snapshot_from(self):
-        builder = _builder(_config(json_columns=_SPECS))
+        builder = _builder(_config(json_columns=_SPECS, detect_failed_casts=True))
         sql = builder.build_failed_cast_probe_sql(snapshot_from="2026-01-02 00:00:00")
         assert "WHERE `_dlt_ingested_at` >= TIMESTAMP '2026-01-02 00:00:00'" in sql
 
