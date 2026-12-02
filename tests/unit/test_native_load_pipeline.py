@@ -1304,7 +1304,7 @@ class TestIncrementalStateLog:
             "f1.parquet", "gs://bucket/prefix/f1.parquet", 1000, 1, None
         )
         p.destination.native_load_chunk.return_value = MagicMock(
-            rows_loaded=5, job_id="j1", rows_by_uri={}
+            rows_loaded=5, job_id="j1"
         )
 
         p._load_chunk([(obj, None)], 1, 1)
@@ -1325,7 +1325,7 @@ class TestIncrementalStateLog:
             "f1.parquet", "gs://bucket/prefix/f1.parquet", 1000, 1, None
         )
         p.destination.native_load_chunk.return_value = MagicMock(
-            rows_loaded=3, job_id="j2", rows_by_uri={}
+            rows_loaded=3, job_id="j2"
         )
 
         p._load_chunk([(obj, None)], 1, 1)

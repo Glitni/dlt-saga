@@ -105,7 +105,6 @@ class NativeLoadResult:
 
     rows_loaded: int
     job_id: str
-    rows_by_uri: dict = field(default_factory=dict)
 
 
 # ---------------------------------------------------------------------------

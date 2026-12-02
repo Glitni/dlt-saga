@@ -1101,10 +1101,6 @@ class NativeLoadPipeline(BasePipeline):
 
         if self._incremental:
             size_by_load_id = {load_id: f.size for f, load_id in zip(files, load_ids)}
-            loaded_rows_by_load_id = {
-                load_id: int(result.rows_by_uri.get(f.full_uri, 0))
-                for f, load_id in zip(files, load_ids)
-            }
             try:
                 self.state_manager.record_loads_success_bulk(
                     pipeline_name=self.pipeline_name,
@@ -1112,7 +1108,6 @@ class NativeLoadPipeline(BasePipeline):
                     load_ids=load_ids,
                     job_id=result.job_id,
                     size_bytes_by_load_id=size_by_load_id,
-                    loaded_rows_by_load_id=loaded_rows_by_load_id,
                     started_at=started_at,
                 )
             except Exception as exc:

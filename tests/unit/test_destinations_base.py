@@ -156,7 +156,6 @@ class TestDataclasses:
         result = NativeLoadResult(rows_loaded=100, job_id="job_123")
         assert result.rows_loaded == 100
         assert result.job_id == "job_123"
-        assert result.rows_by_uri == {}
 
     def test_materialization_hints_defaults(self):
         hints = MaterializationHints()

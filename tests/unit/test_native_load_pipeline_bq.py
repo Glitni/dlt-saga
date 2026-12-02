@@ -30,9 +30,6 @@ def _make_dest() -> BigQueryDestination:
     dest._transfer_table.side_effect = lambda spec, select_sql, location=None: (
         BigQueryDestination._transfer_table(dest, spec, select_sql, location)
     )
-    dest._native_load_rowcounts.side_effect = lambda spec, transfer_id=None: (
-        BigQueryDestination._native_load_rowcounts(dest, spec, transfer_id)
-    )
     dest._run_insert.side_effect = lambda sql, job_config=None: (
         BigQueryDestination._run_insert(dest, sql, job_config)
     )
@@ -104,7 +101,6 @@ class TestNativeLoadChunkBQ:
         dest.list_table_columns.return_value = [("col1", "STRING")]
         dest._patch_ext_for_hints.return_value = [("col1", "STRING")]
         dest._native_load_create_target.return_value = (5, "job-001")
-        dest._native_load_rowcounts.return_value = {}
         spec = _make_spec(target_exists=False)
 
         BigQueryDestination.native_load_chunk(dest, spec)
@@ -119,7 +115,6 @@ class TestNativeLoadChunkBQ:
         dest.list_table_columns.return_value = [("col1", "STRING")]
         dest._patch_ext_for_hints.return_value = [("col1", "STRING")]
         dest._native_load_create_target.return_value = (10, "job-001")
-        dest._native_load_rowcounts.return_value = {}
         spec = _make_spec(target_exists=False)
 
         result = BigQueryDestination.native_load_chunk(dest, spec)
@@ -132,7 +127,7 @@ class TestNativeLoadChunkBQ:
         dest = _make_dest()
         dest.list_table_columns.return_value = [("col1", "STRING")]
         dest._patch_ext_for_hints.return_value = [("col1", "STRING")]
-        dest._native_load_insert_into_target.return_value = (7, "job-002", {})
+        dest._native_load_insert_into_target.return_value = (7, "job-002")
         spec = _make_spec(target_exists=True)
 
         result = BigQueryDestination.native_load_chunk(dest, spec)
@@ -333,7 +328,6 @@ class TestNativeLoadChunkExternalSchema:
         dest.list_table_columns.return_value = [("app_id", "STRING")]
         dest._patch_ext_for_hints.return_value = [("app_id", "STRING")]
         dest._native_load_create_target.return_value = (1, "job")
-        dest._native_load_rowcounts.return_value = {}
         schema = [("app_id", "STRING"), ("txn_id", "STRING")]
         spec = _make_spec(file_type="csv", target_exists=False, external_schema=schema)
 
@@ -410,11 +404,11 @@ class TestConcurrentNativeLoadSupport:
 
 @pytest.mark.unit
 class TestNativeLoadInsertIntoTarget:
-    """Incremental and cross-cloud appends stage through a transient transfer
-    table: CTAS from the external table, INSERT from it, count per file from
-    it, drop it. Other appends insert straight from the external table."""
+    """A cross-cloud append stages through a transient transfer table: CTAS
+    from the external table, INSERT from it, drop it. A same-cloud append
+    inserts straight from the external table."""
 
-    def _dest(self, rows_by_uri=None):
+    def _dest(self):
         dest = _make_dest()
         dest.config.project_id = "proj"
         dest.list_table_columns.return_value = [("col1", "STRING")]
@@ -422,9 +416,6 @@ class TestNativeLoadInsertIntoTarget:
         job.job_id = "job-x"
         job.num_dml_affected_rows = 3
         dest._client.return_value.query.return_value = job
-        dest.execute_sql.return_value = [
-            MagicMock(uri=uri, cnt=cnt) for uri, cnt in (rows_by_uri or {}).items()
-        ]
         return dest, job
 
     def _insert(self, dest, spec, query_location=None):
@@ -439,53 +430,33 @@ class TestNativeLoadInsertIntoTarget:
     def _insert_sql(self, dest):
         return dest._client.return_value.query.call_args[0][0]
 
-    def test_non_incremental_inserts_straight_from_the_external_table(self):
-        """Nothing records per-file counts, so a transfer table would only add
-        a second pass over the chunk."""
+    @pytest.mark.parametrize("incremental", [False, True])
+    def test_same_cloud_inserts_straight_from_the_external_table(self, incremental):
+        """A transfer table would only add a second pass over the chunk."""
         dest, _ = self._dest()
 
-        rows, job_id, rows_by_uri = self._insert(dest, _make_spec(target_exists=True))
+        rows, job_id = self._insert(
+            dest, _make_spec(target_exists=True, incremental=incremental)
+        )
 
         dest.execute_sql_with_job.assert_not_called()
+        dest.execute_sql.assert_not_called()
         assert "FROM proj.ds_staging.ext" in self._insert_sql(dest)
         job_config = dest._client.return_value.query.call_args[1]["job_config"]
         assert job_config.default_dataset.dataset_id == "ds_staging"
-        assert (rows, job_id, rows_by_uri) == (3, "job-x", {})
-
-    def test_incremental_stages_in_staging_under_the_ext_prefix(self):
-        """So the orphan sweep reclaims it if a crash skips the drop."""
-        dest, _ = self._dest()
-
-        self._insert(dest, _make_spec(target_exists=True, incremental=True))
-
-        ctas = dest.execute_sql_with_job.call_args[0][0]
-        assert ctas.startswith("CREATE TABLE proj.ds_staging.tbl__ext_xfer_")
-        assert "FROM proj.ds_staging.ext" in ctas
-        assert "FROM proj.ds_staging.tbl__ext_xfer_" in self._insert_sql(dest)
-        dataset, table = dest.drop_table.call_args[0]
-        assert dataset == "ds_staging" and table.startswith("tbl__ext_xfer_")
+        assert (rows, job_id) == (3, "job-x")
 
     def test_transfer_table_expires_on_its_own(self):
         """A crash between CTAS and drop must not leave a data copy behind."""
         dest, _ = self._dest()
+        spec = _make_spec(target_exists=True, omni_location="aws-eu-west-1")
 
-        self._insert(dest, _make_spec(target_exists=True, incremental=True))
+        self._insert(dest, spec, "aws-eu-west-1")
 
         ctas = dest.execute_sql_with_job.call_args[0][0]
         assert (
             "OPTIONS(expiration_timestamp = TIMESTAMP_ADD(CURRENT_TIMESTAMP()" in ctas
         )
-
-    def test_counts_come_from_the_transfer_table(self):
-        dest, _ = self._dest({"gs://b/f1.parquet": 2, "gs://b/f2.parquet": 1})
-
-        _, _, rows_by_uri = self._insert(
-            dest, _make_spec(target_exists=True, incremental=True)
-        )
-
-        count_sql = dest.execute_sql.call_args[0][0]
-        assert "FROM proj.ds_staging.tbl__ext_xfer_" in count_sql
-        assert rows_by_uri == {"gs://b/f1.parquet": 2, "gs://b/f2.parquet": 1}
 
     def test_cross_cloud_ctas_in_omni_region_then_in_region_insert(self):
         dest, _ = self._dest()
@@ -505,18 +476,20 @@ class TestNativeLoadInsertIntoTarget:
         dest, job = self._dest()
         job.result.side_effect = RuntimeError("insert failed")
 
+        spec = _make_spec(target_exists=True, omni_location="aws-eu-west-1")
         with pytest.raises(RuntimeError, match="insert failed"):
-            self._insert(dest, _make_spec(target_exists=True, incremental=True))
+            self._insert(dest, spec, "aws-eu-west-1")
 
         dest.drop_table.assert_called_once()
 
-    @pytest.mark.parametrize("incremental", [False, True])
-    def test_insert_waits_without_client_timeout(self, incremental):
+    @pytest.mark.parametrize("omni_location", [None, "aws-eu-west-1"])
+    def test_insert_waits_without_client_timeout(self, omni_location):
         """Giving up on a running INSERT client-side would record its files as
         failed while the job still commits, so the next run duplicates them."""
         dest, job = self._dest()
+        spec = _make_spec(target_exists=True, omni_location=omni_location)
 
-        self._insert(dest, _make_spec(target_exists=True, incremental=incremental))
+        self._insert(dest, spec, omni_location)
 
         job.result.assert_called_once_with()
 
@@ -640,80 +613,6 @@ class TestNativeLoadCreateTarget:
 
         sql = dest.execute_sql_with_job.call_args[0][0]
         assert "partition_expiration_days" not in sql
-
-
-# ---------------------------------------------------------------------------
-# _native_load_rowcounts
-# ---------------------------------------------------------------------------
-
-
-@pytest.mark.unit
-class TestNativeLoadRowcountsBQ:
-    def test_returns_counts_per_uri(self):
-        dest = _make_dest()
-        dest.execute_sql.return_value = [
-            MagicMock(uri="gs://bucket/prefix/f1.parquet", cnt=100),
-            MagicMock(uri="gs://bucket/prefix/f2.parquet", cnt=200),
-        ]
-        dest.get_full_table_id.return_value = "proj.ds.tbl"
-        spec = _make_spec(incremental=True)
-
-        result = BigQueryDestination._native_load_rowcounts(dest, spec)
-
-        assert result["gs://bucket/prefix/f1.parquet"] == 100
-        assert result["gs://bucket/prefix/f2.parquet"] == 200
-
-    def test_returns_empty_when_no_file_name_col(self):
-        dest = _make_dest()
-        spec = _make_spec(
-            derived_columns=[
-                DerivedColumn(
-                    "_dlt_ingested_at", "TIMESTAMP '2026-01-01'", "TIMESTAMP"
-                ),
-                # no _dlt_source_file_name
-            ]
-        )
-        result = BigQueryDestination._native_load_rowcounts(dest, spec)
-        assert result == {}
-        dest.execute_sql.assert_not_called()
-
-    def test_returns_empty_on_query_failure(self):
-        dest = _make_dest()
-        dest.execute_sql.side_effect = RuntimeError("BQ error")
-        spec = _make_spec(incremental=True)
-
-        result = BigQueryDestination._native_load_rowcounts(dest, spec)
-        assert result == {}
-
-    def test_sql_uses_ingested_at_filter(self):
-        dest = _make_dest()
-        dest.execute_sql.return_value = []
-        spec = _make_spec(incremental=True)
-
-        BigQueryDestination._native_load_rowcounts(dest, spec)
-
-        sql = dest.execute_sql.call_args[0][0]
-        assert "WHERE" in sql
-        assert "_dlt_ingested_at" in sql
-
-    def test_transfer_table_needs_no_ingested_at_filter(self):
-        dest = _make_dest()
-        dest.execute_sql.return_value = []
-
-        BigQueryDestination._native_load_rowcounts(
-            dest, _make_spec(incremental=True), transfer_id="proj.st.xfer"
-        )
-
-        sql = dest.execute_sql.call_args[0][0]
-        assert "FROM proj.st.xfer" in sql
-        assert "WHERE" not in sql
-
-    def test_skipped_when_not_incremental(self):
-        """Only incremental runs record per-file counts."""
-        dest = _make_dest()
-
-        assert BigQueryDestination._native_load_rowcounts(dest, _make_spec()) == {}
-        dest.execute_sql.assert_not_called()
 
 
 # ---------------------------------------------------------------------------
@@ -855,8 +754,7 @@ class TestNativeLoadChunkCrossCloud:
             "projects/proj/locations/aws-eu-west-1/connections/my-conn"
         )
         dest._native_load_create_target.return_value = (5, "job-omni")
-        dest._native_load_insert_into_target.return_value = (5, "job-omni", {})
-        dest._native_load_rowcounts.return_value = {}
+        dest._native_load_insert_into_target.return_value = (5, "job-omni")
         return dest
 
     def test_omni_staging_dataset_ensured_in_omni_region(self):
@@ -898,7 +796,6 @@ class TestNativeLoadChunkCrossCloud:
         dest.list_table_columns.return_value = [("col1", "STRING")]
         dest._patch_ext_for_hints.return_value = [("col1", "STRING")]
         dest._native_load_create_target.return_value = (5, "job-gcs")
-        dest._native_load_rowcounts.return_value = {}
         BigQueryDestination.native_load_chunk(dest, _make_spec(target_exists=False))
         dest._ensure_dataset.assert_not_called()
         _, kwargs = dest.create_external_table.call_args

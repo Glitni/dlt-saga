@@ -156,7 +156,7 @@ class TestNativeLoadStateManager:
         # Rows past the first chunk must keep their own load_id. Regression for
         # chunking rows while zipping against the full load_ids list, which
         # re-paired every chunk against load_ids[0:CHUNK] — so rows 1000+ got
-        # the wrong load_id / size_bytes / loaded_rows.
+        # the wrong load_id / size_bytes.
         dest = self._make_dest()
         mgr = NativeLoadStateManager(dest, "my_dataset")
         n = _BULK_INSERT_CHUNK + 3
@@ -189,7 +189,6 @@ class TestNativeLoadStateManager:
             load_ids=[make_load_id("pipeline", "gs://b/f1.parquet", 1)],
             job_id="job123",
             size_bytes_by_load_id={},
-            loaded_rows_by_load_id={},
             started_at="2024-01-01T00:00:00+00:00",
         )
         insert_calls = [

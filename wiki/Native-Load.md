@@ -23,7 +23,7 @@ For smaller or more complex sources (type coercions, multi-sheet, REST APIs), th
 
 | Destination | Mechanic | Supported URI schemes |
 |---|---|---|
-| BigQuery | External table → `INSERT INTO` (or CTAS on first run); incremental and `s3://` appends stage through a transient transfer table | `gs://`, `s3://` (via BigQuery Omni) |
+| BigQuery | External table → `INSERT INTO` (or CTAS on first run); `s3://` appends stage through a transient transfer table | `gs://`, `s3://` (via BigQuery Omni) |
 | Databricks | `COPY INTO` with `mergeSchema = true` | `gs://`, `abfss://` |
 
 Loading from Amazon S3 into BigQuery uses a BigQuery Omni cross-cloud connection — see [Amazon S3 via BigQuery Omni](#amazon-s3-via-bigquery-omni) below. `s3://` on Databricks is not yet supported.
@@ -157,7 +157,7 @@ A pattern that cannot reach below `source_uri` also prunes the listing server-si
 | `autodetect_schema` | `true` | Let the destination infer column types from the files. |
 | `include_file_metadata` | `true` | Inject `_dlt_source_file_name` and (when `filename_date_regex` is set) `_dlt_source_file_date`. |
 | `min_rows` | — | Minimum rows the source must carry. Counted before anything is written; a short source aborts the run with the target untouched. BigQuery only — see [Guarding against short loads](#guarding-against-short-loads-min_rows). |
-| `staging_dataset` | `<target_dataset>_staging` (`_omni_staging` for `s3://`) | BigQuery only: dataset for transient external tables, and for the transfer tables incremental `gs://` appends stage through. For `s3://` it is created in the Omni region. |
+| `staging_dataset` | `<target_dataset>_staging` (`_omni_staging` for `s3://`) | BigQuery only: dataset for transient external tables. For `s3://` it is created in the Omni region. |
 
 ### Amazon S3 (BigQuery Omni)
 
@@ -207,7 +207,7 @@ filters:
     value: bm
 ```
 
-When a file's rows are 100% filtered out, the file is still recorded in `_saga_native_load_log` with `loaded_rows = 0`, so it isn't re-scanned on the next incremental run. See [Row Filters in Configuration](Configuration#row-filters) for the full operator set and JSON-path semantics.
+When a file's rows are 100% filtered out, the file is still recorded as loaded in `_saga_native_load_log`, so it isn't re-scanned on the next incremental run. See [Row Filters in Configuration](Configuration#row-filters) for the full operator set and JSON-path semantics.
 
 ### CSV options
 
@@ -442,7 +442,7 @@ Replace the entire ADF pipeline with one YAML file and `saga ingest`.
 | `… failed assuming into your AWS IAM role because the session duration … is smaller than the requested` | AWS role max session duration < 12h | Set the IAM role's maximum session duration to 12 hours. |
 | `Source URI scheme '…' is not supported by destination` | Using a scheme the destination doesn't handle (e.g. `abfss://` on BigQuery) | BigQuery supports `gs://` and `s3://` (S3 via BigQuery Omni); Databricks supports `gs://` and `abfss://`. |
 | `499 … Job execution was cancelled: Job timed out` on `POST …/tables` | Too many URIs in one chunk's external table for BigQuery to create it in time | Lower `load_batch_size`. |
-| BigQuery external table quota errors | Too many tables in the staging dataset at once | Lower `load_concurrency`: each running chunk holds one external table, plus a transfer table on incremental appends. |
+| BigQuery external table quota errors | Too many tables in the staging dataset at once | Lower `load_concurrency`: each running chunk holds one external table. |
 | `COPY INTO` fails with permission error | UC external location not granted | Verify `GRANT READ FILES` on the external location (see setup above). |
 | Full-refresh PURGE fails | Storage credential missing DELETE permission | Grant DELETE on the external location, or use `--full-refresh` with manual file cleanup. |
 | Columns not appearing after schema evolution | BigQuery: column name in source doesn't normalize to expected name | Check the snake_case normalization of the source column name (e.g. `OrderID` → `order_id`). New columns are always added automatically. |

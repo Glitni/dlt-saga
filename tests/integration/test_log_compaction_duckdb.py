@@ -51,7 +51,7 @@ class TestNativeLoadCollapse:
         spec = _native_spec()
         rows = [("gs://b/f1.parquet", "20240101", 1)]
         ids, started = mgr.record_loads_started_bulk("p", rows)
-        mgr.record_loads_success_bulk("p", rows, ids, "job", {}, {}, started)
+        mgr.record_loads_success_bulk("p", rows, ids, "job", {}, started)
 
         loaded_before = mgr.get_loaded_uri_generations("p")
         result = compact_log(dest, spec, dry_run=False)
@@ -66,7 +66,7 @@ class TestNativeLoadCollapse:
         spec = _native_spec()
         rows = [("gs://b/f1.parquet", "20240101", 1)]
         ids, started = mgr.record_loads_started_bulk("p", rows)
-        mgr.record_loads_success_bulk("p", rows, ids, "job", {}, {}, started)
+        mgr.record_loads_success_bulk("p", rows, ids, "job", {}, started)
 
         compact_log(dest, spec, dry_run=False)
         second = compact_log(dest, spec, dry_run=False)
@@ -77,7 +77,7 @@ class TestNativeLoadCollapse:
         spec = _native_spec()
         rows = [("gs://b/f1.parquet", "20240101", 1)]
         ids, started = mgr.record_loads_started_bulk("p", rows)
-        mgr.record_loads_success_bulk("p", rows, ids, "job", {}, {}, started)
+        mgr.record_loads_success_bulk("p", rows, ids, "job", {}, started)
 
         result = compact_log(dest, spec, dry_run=True)
         assert result == {"collapsed": 1, "orphaned": 0}
