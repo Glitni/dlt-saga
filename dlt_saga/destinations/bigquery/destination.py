@@ -700,6 +700,11 @@ class BigQueryDestination(BigQueryBaseDestination):
         }
         return type_map.get(logical_type, logical_type.upper())
 
+    def temporal_literal_keyword(self, column_type: str) -> Optional[str]:
+        if self.normalize_type_name(column_type) == "DATETIME":
+            return "DATETIME"
+        return super().temporal_literal_keyword(column_type)
+
     def safe_cast(self, expression: str, dlt_type: str) -> str:
         return f"SAFE_CAST({expression} AS {self.dlt_type_to_native(dlt_type)})"
 

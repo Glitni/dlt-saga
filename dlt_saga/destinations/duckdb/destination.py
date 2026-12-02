@@ -478,6 +478,13 @@ class DuckDBDestination(Destination):
         canonical = super().normalize_type_name(type_name)
         return self.TYPE_NAME_ALIASES.get(canonical, canonical)
 
+    def temporal_literal_keyword(self, column_type: str) -> Optional[str]:
+        # A TIMESTAMP literal drops an offset and is then read in the session
+        # time zone when compared with a zone-aware column.
+        if self.normalize_type_name(column_type) == "TIMESTAMPTZ":
+            return "TIMESTAMPTZ"
+        return super().temporal_literal_keyword(column_type)
+
     def _render_regex_match(self, col_sql: str, pattern: str) -> str:
         # SIMILAR TO must match the whole value; a filter's regex is a search.
         return f"regexp_matches({col_sql}, '{self.escape_string_literal(pattern)}')"

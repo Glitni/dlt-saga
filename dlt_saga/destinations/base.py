@@ -707,6 +707,22 @@ class Destination(ABC):
         """Return SQL expression to cast a value to string type."""
         return f"CAST({expression} AS {self.type_name('string')})"
 
+    def temporal_literal_keyword(self, column_type: str) -> Optional[str]:
+        """Keyword a constant of a date or timestamp column's type is written with.
+
+        ``<keyword> '<ISO text>'`` must denote the instant the text names when
+        compared with a column of ``column_type`` (a catalog spelling), an
+        offset in the text included. ``None`` for a type that is neither a
+        date nor a timestamp. The default covers ``DATE`` and one timestamp
+        type; a destination with several overrides.
+        """
+        kind = self.normalize_type_name(column_type)
+        if kind == "DATE":
+            return "DATE"
+        if kind.startswith("TIMESTAMP"):
+            return "TIMESTAMP"
+        return None
+
     def null_safe_equals(self, left: str, right: str) -> str:
         """Return a predicate that is TRUE when both sides are equal *or both NULL*.
 

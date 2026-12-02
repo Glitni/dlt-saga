@@ -689,6 +689,13 @@ class DatabricksDestination(Destination):
     def cast_to_string(self, expression: str) -> str:
         return f"CAST({expression} AS STRING)"
 
+    def temporal_literal_keyword(self, column_type: str) -> Optional[str]:
+        # A TIMESTAMP literal is read in the session time zone, which moves a
+        # wall-clock time the zone skips at a clock change.
+        if self.normalize_type_name(column_type) == "TIMESTAMP_NTZ":
+            return "TIMESTAMP_NTZ"
+        return super().temporal_literal_keyword(column_type)
+
     def null_safe_equals(self, left: str, right: str) -> str:
         # Spark SQL has no IS [NOT] DISTINCT FROM; <=> is its null-safe equality.
         return f"{left} <=> {right}"
