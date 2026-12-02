@@ -1,11 +1,18 @@
 """Unit tests for historize ``strategy: insert_only``: config, fingerprint and SQL shape."""
 
-from datetime import date
+from datetime import date, datetime
 
 import pytest
 
+from dlt_saga.destinations.bigquery.destination import BigQueryDestination
+from dlt_saga.destinations.databricks.destination import DatabricksDestination
+from dlt_saga.destinations.duckdb.destination import DuckDBDestination
 from dlt_saga.historize.config import HistorizeConfig
-from dlt_saga.historize.sql import HistorizeSqlBuilder, coalesce_day_ranges
+from dlt_saga.historize.sql import (
+    HistorizeSqlBuilder,
+    coalesce_day_ranges,
+    coalesce_ranges,
+)
 from dlt_saga.historize.state import HistorizeStateManager
 from tests.unit.test_historize_filters import _stub_destination
 
@@ -23,9 +30,13 @@ def _builder(**historize):
         snapshot_column="snapshot_date",
         **historize,
     )
+    destination = _stub_destination()
+    destination.temporal_literal_keyword.side_effect = object.__new__(
+        BigQueryDestination
+    ).temporal_literal_keyword
     return HistorizeSqlBuilder(
         config=config,
-        destination=_stub_destination(),
+        destination=destination,
         source_table_id="proj.ds.src",
         target_table_id="proj.ds.tgt",
         primary_key=["id"],
@@ -68,8 +79,28 @@ class TestInsertOnlyConfig:
         with pytest.raises(ValueError, match=f"historize.{key} is not supported"):
             _config(**option)
 
-    def test_window_requires_partition_column(self):
-        with pytest.raises(ValueError, match="partition_column"):
+    def test_window_column_defaults_to_partition_column(self):
+        assert (
+            _config(dedup_window_days=1, partition_column="event_time").dedup_column
+            == "event_time"
+        )
+        config = _config(
+            dedup_window_days=1,
+            partition_column="event_date",
+            dedup_window_column="event_time",
+        )
+        assert config.dedup_column == "event_time"
+        assert (
+            _config(dedup_window_hours=1, dedup_window_column="event_time").dedup_column
+            == "event_time"
+        )
+
+    def test_window_column_without_a_window_rejected(self):
+        with pytest.raises(ValueError, match="no window is set"):
+            _config(dedup_window_column="event_time")
+
+    def test_window_requires_a_column(self):
+        with pytest.raises(ValueError, match="dedup_window_column"):
             _config(dedup_window_days=1)
         assert (
             _config(
@@ -78,11 +109,28 @@ class TestInsertOnlyConfig:
             == 0
         )
 
+    def test_hour_window_requires_a_column(self):
+        with pytest.raises(ValueError, match="dedup_window_column"):
+            _config(dedup_window_hours=6)
+        config = _config(dedup_window_hours=0, partition_column="event_time")
+        assert config.dedup_window_key == "dedup_window_hours"
+
+    def test_day_and_hour_window_together_rejected(self):
+        with pytest.raises(ValueError, match="Set one of them"):
+            _config(
+                dedup_window_days=1,
+                dedup_window_hours=6,
+                partition_column="event_time",
+            )
+
     @pytest.mark.parametrize(
         "option",
         [
             {"dedup_window_days": -1, "partition_column": "event_time"},
             {"dedup_window_days": True, "partition_column": "event_time"},
+            {"dedup_window_hours": -1, "partition_column": "event_time"},
+            {"dedup_window_hours": True, "partition_column": "event_time"},
+            {"dedup_window_hours": 1.5, "partition_column": "event_time"},
             {"batch_max_rows": 0},
             {"batch_max_rows": "many"},
         ],
@@ -96,6 +144,8 @@ class TestInsertOnlyConfig:
         "option",
         [
             {"dedup_window_days": 1, "partition_column": "event_time"},
+            {"dedup_window_hours": 1, "partition_column": "event_time"},
+            {"dedup_window_column": "event_time"},
             {"batch_max_rows": 10},
         ],
     )
@@ -104,6 +154,57 @@ class TestInsertOnlyConfig:
             HistorizeConfig.from_dict(
                 {"strategy": strategy, **option}, top_level_primary_key=["id"]
             )
+
+
+@pytest.mark.unit
+class TestDedupWindowLayoutWarning:
+    @pytest.mark.parametrize(
+        "layout",
+        [
+            {"dedup_window_days": 1, "partition_column": "event_time"},
+            {
+                "dedup_window_days": 1,
+                "dedup_window_column": "event_time",
+                "cluster_columns": ["id", "Event_Time"],
+            },
+            {
+                "dedup_window_hours": 6,
+                "partition_column": "event_date",
+                "dedup_window_column": "event_time",
+                "cluster_columns": ["event_time"],
+            },
+            {},
+        ],
+    )
+    def test_layout_the_window_prunes_by_is_silent(self, layout):
+        assert _config(**layout).dedup_window_layout_warning is None
+
+    def test_day_window_on_a_column_outside_the_layout_warns(self):
+        warning = _config(
+            dedup_window_days=1,
+            partition_column="event_date",
+            dedup_window_column="event_time",
+        ).dedup_window_layout_warning
+
+        assert "not partitioned or clustered by" in warning
+        assert "reads the whole table" in warning
+
+    def test_hour_window_on_a_partition_column_warns(self):
+        warning = _config(
+            dedup_window_hours=6, partition_column="event_time"
+        ).dedup_window_layout_warning
+
+        assert "not clustered by" in warning
+        assert "reads whole days" in warning
+        assert "or use dedup_window_days" in warning
+
+    def test_hour_window_on_an_unclustered_column_warns(self):
+        warning = _config(
+            dedup_window_hours=6, dedup_window_column="event_time"
+        ).dedup_window_layout_warning
+
+        assert "reads the whole table" in warning
+        assert "or use dedup_window_days" not in warning
 
 
 @pytest.mark.unit
@@ -125,6 +226,11 @@ class TestInsertOnlyFingerprint:
             partition_column="event_time", dedup_window_days=3, batch_max_rows=5
         )
         assert plain == tuned
+        assert plain == self._decoded(
+            partition_column="event_time",
+            dedup_window_column="received_at",
+            dedup_window_hours=6,
+        )
 
 
 @pytest.mark.unit
@@ -157,6 +263,48 @@ class TestCoalesceDayRanges:
 
 
 @pytest.mark.unit
+class TestCoalesceRanges:
+    def test_overlapping_timestamp_ranges_merge(self):
+        ranges = [
+            (datetime(2026, 1, 2, 0, 0), datetime(2026, 1, 2, 9, 0)),
+            (datetime(2026, 1, 1, 20, 0), datetime(2026, 1, 2, 3, 0)),
+            (datetime(2026, 1, 5, 10, 0), datetime(2026, 1, 5, 11, 0)),
+        ]
+        assert coalesce_ranges(ranges) == [
+            (datetime(2026, 1, 1, 20, 0), datetime(2026, 1, 2, 9, 0)),
+            (datetime(2026, 1, 5, 10, 0), datetime(2026, 1, 5, 11, 0)),
+        ]
+
+
+@pytest.mark.unit
+class TestTemporalLiteralKeyword:
+    @pytest.mark.parametrize(
+        "destination_class, column_type, keyword",
+        [
+            (BigQueryDestination, "DATE", "DATE"),
+            (BigQueryDestination, "DATETIME", "DATETIME"),
+            (BigQueryDestination, "TIMESTAMP", "TIMESTAMP"),
+            (BigQueryDestination, "STRING", None),
+            (DatabricksDestination, "date", "DATE"),
+            (DatabricksDestination, "timestamp", "TIMESTAMP"),
+            (DatabricksDestination, "timestamp_ntz", "TIMESTAMP_NTZ"),
+            (DatabricksDestination, "string", None),
+            (DuckDBDestination, "DATE", "DATE"),
+            (DuckDBDestination, "TIMESTAMP", "TIMESTAMP"),
+            (DuckDBDestination, "TIMESTAMP_NS", "TIMESTAMP"),
+            (DuckDBDestination, "TIMESTAMP WITH TIME ZONE", "TIMESTAMPTZ"),
+            (DuckDBDestination, "VARCHAR", None),
+        ],
+    )
+    def test_keyword_follows_the_column_type(
+        self, destination_class, column_type, keyword
+    ):
+        destination = object.__new__(destination_class)
+
+        assert destination.temporal_literal_keyword(column_type) == keyword
+
+
+@pytest.mark.unit
 class TestStoredScope:
     def test_ranges_are_constants_on_the_target_column(self):
         scope = _builder(
@@ -173,8 +321,7 @@ class TestStoredScope:
         [
             ("DATE", "DATE"),
             ("DATETIME", "DATETIME"),
-            ("timestamp_ntz", "TIMESTAMP"),
-            ("TIMESTAMP WITH TIME ZONE", "TIMESTAMP"),
+            ("TIMESTAMP", "TIMESTAMP"),
         ],
     )
     def test_literal_follows_the_column_type(self, column_type, keyword):
@@ -183,6 +330,17 @@ class TestStoredScope:
         ).build_stored_scope_sql(["2026-01-10"], column_type)
 
         assert f">= {keyword} '2026-01-10'" in scope
+
+    def test_window_column_is_bounded_instead_of_the_partition_column(self):
+        builder = _builder(
+            partition_column="event_date",
+            dedup_window_column="event_time",
+            dedup_window_days=0,
+        )
+
+        assert "CAST(`event_time` AS DATE)" in builder.build_batch_days_sql("1 = 1")
+        scope = builder.build_stored_scope_sql(["2026-01-10"], "TIMESTAMP")
+        assert scope.startswith("(t.`event_time` >= TIMESTAMP '2026-01-10'")
 
     def test_null_day_adds_the_null_rows(self):
         scope = _builder(
@@ -199,6 +357,62 @@ class TestStoredScope:
         builder = _builder(partition_column="event_time", dedup_window_days=0)
         with pytest.raises(ValueError, match="date or timestamp"):
             builder.build_stored_scope_sql([], "STRING")
+
+
+@pytest.mark.unit
+class TestStoredSpanScope:
+    def _builder(self, hours=6):
+        return _builder(partition_column="event_time", dedup_window_hours=hours)
+
+    def test_batch_spans_are_widened_per_day_of_the_column(self):
+        sql = self._builder().build_batch_spans_sql("snapshot_date = 1")
+
+        assert "MIN(`event_time`) - INTERVAL 6 HOUR" in sql
+        assert "MAX(`event_time`) + INTERVAL 6 HOUR" in sql
+        assert sql.endswith("GROUP BY CAST(`event_time` AS DATE)")
+
+    def test_spans_are_inclusive_constants_on_the_target_column(self):
+        scope = self._builder().build_stored_span_scope_sql(
+            [("2026-01-10 03:45:00+00", "2026-01-10 16:00:00.5+00")], "TIMESTAMP"
+        )
+
+        assert scope == (
+            "(t.`event_time` >= TIMESTAMP '2026-01-10 03:45:00+00:00' "
+            "AND t.`event_time` <= TIMESTAMP '2026-01-10 16:00:00.500000+00:00')"
+        )
+
+    def test_overlapping_spans_are_one_range(self):
+        scope = self._builder().build_stored_span_scope_sql(
+            [
+                ("2026-01-10 18:00:00", "2026-01-11 05:59:00"),
+                ("2026-01-09 17:50:00", "2026-01-10 05:59:00"),
+                ("2026-01-10 02:00:00", "2026-01-10 03:00:00"),
+            ],
+            "DATETIME",
+        )
+
+        assert scope == (
+            "(t.`event_time` >= DATETIME '2026-01-09 17:50:00' "
+            "AND t.`event_time` <= DATETIME '2026-01-10 05:59:00') OR "
+            "(t.`event_time` >= DATETIME '2026-01-10 18:00:00' "
+            "AND t.`event_time` <= DATETIME '2026-01-11 05:59:00')"
+        )
+
+    def test_null_span_adds_the_null_rows(self):
+        scope = self._builder().build_stored_span_scope_sql(
+            [("2026-01-10 00:00:00", "2026-01-10 01:00:00"), (None, None)],
+            "TIMESTAMP",
+        )
+
+        assert scope.endswith("OR t.`event_time` IS NULL")
+
+    def test_empty_batch_has_no_scope(self):
+        assert self._builder().build_stored_span_scope_sql([], "TIMESTAMP") is None
+
+    @pytest.mark.parametrize("column_type", ["DATE", "STRING"])
+    def test_column_without_a_time_of_day_rejected(self, column_type):
+        with pytest.raises(ValueError, match="needs a timestamp column"):
+            self._builder().stored_scope_literal_keyword(column_type)
 
 
 @pytest.mark.unit

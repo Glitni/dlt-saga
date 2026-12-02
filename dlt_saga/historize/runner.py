@@ -2084,9 +2084,9 @@ class HistorizeRunner:
         self._warn_failed_casts(discovery)
 
         value_columns = self._discover_value_columns()
-        if self.config.dedup_window_days is not None:
-            # Before any write: the bound needs a date or timestamp column.
-            self.sql_builder.build_stored_scope_sql([], self._partition_column_type())
+        if self.config.dedup_window_key:
+            self._guard_dedup_window_column(value_columns)
+            self._warn_unpruned_dedup_window()
         value_columns = self._prepare_existing_target(needs_full, value_columns)
         timings["init"] = time.time() - init_start
 
@@ -2163,9 +2163,47 @@ class HistorizeRunner:
         )
         return scope, late.snapshot_count
 
-    def _partition_column_type(self) -> str:
-        """Catalog type of ``partition_column`` in the source relation."""
-        return self._source_column_type(self.config.partition_column or "") or ""
+    def _guard_dedup_window_column(self, value_columns: List[str]) -> None:
+        """Refuse a dedup window the stored rows can't be bounded by, before any write.
+
+        Raises:
+            ValueError: the dedup window column is missing from the source or
+                not carried into the historized table, or its type can't
+                carry the configured window.
+        """
+        column = self.config.dedup_column or ""
+        key = self.config.dedup_window_key
+        remedy = (
+            f"Set dedup_window_column to a source column that is carried into "
+            f"the historized table, or remove {key} to check the whole table."
+        )
+        if self._source_column_type(column) is None:
+            raise ValueError(
+                f"historize.{key} bounds the stored-key check on '{column}', "
+                f"which {self.source_table_id} doesn't have. {remedy}"
+            )
+        carried = {c.lower() for c in [*self.sql_builder.primary_key, *value_columns]}
+        if column.lower() not in carried:
+            raise ValueError(
+                f"historize.{key} bounds the stored-key check on '{column}', "
+                f"which the historized table doesn't have: snapshot_column, "
+                f"saga's own columns and exclude_columns are not carried into "
+                f"it. {remedy}"
+            )
+        self.sql_builder.stored_scope_literal_keyword(self._dedup_column_type())
+
+    def _warn_unpruned_dedup_window(self) -> None:
+        """Warn when the configured layout gives the dedup window nothing to prune by."""
+        dest = self.destination
+        if not (dest.supports_partitioning() or dest.supports_clustering()):
+            return
+        warning = self.config.dedup_window_layout_warning
+        if warning:
+            self.logger.warning(f"{self.pipeline_name}: {warning}")
+
+    def _dedup_column_type(self) -> str:
+        """Catalog type of the dedup window column in the source relation."""
+        return self._source_column_type(self.config.dedup_column or "") or ""
 
     def _insert_only_late_rows(
         self,
@@ -2254,27 +2292,41 @@ class HistorizeRunner:
     ) -> int:
         """Insert one batch's new keys; return the number of rows written.
 
-        With ``dedup_window_days`` the stored-key check is bounded by the days
-        of ``partition_column`` the batch holds, read first so the bound is a
-        constant the destination can prune by.
+        With a dedup window the stored-key check is bounded by the
+        dedup window column's values the batch holds, read first so the bound
+        is a constant the destination can prune by.
         """
         stored_scope = None
-        if self.config.dedup_window_days is not None:
-            days_sql = self.sql_builder.build_batch_days_sql(source_filter)
-            days = [
-                None if row.batch_day is None else str(row.batch_day)
-                for row in self.destination.execute_sql(days_sql, self.schema)
-            ]
-            stored_scope = self.sql_builder.build_stored_scope_sql(
-                days, self._partition_column_type()
-            )
+        if self.config.dedup_window_key:
+            stored_scope = self._stored_scope(source_filter)
             if stored_scope is None:
                 return 0
+            self.logger.debug(f"Stored-key check bounded by: {stored_scope}")
         sql = self.sql_builder.build_insert_only_sql(
             value_columns, source_filter, stored_scope
         )
         self.logger.debug(f"Insert-only SQL ({len(sql)} chars)")
         return self.destination.execute_dml(sql, self.schema)
+
+    def _stored_scope(self, source_filter: str) -> Optional[str]:
+        """Predicate bounding the stored-key check for one batch; None when it is empty."""
+        column_type = self._dedup_column_type()
+        if self.config.dedup_window_hours is not None:
+            spans_sql = self.sql_builder.build_batch_spans_sql(source_filter)
+            spans = [
+                (
+                    None if row.span_start is None else str(row.span_start),
+                    None if row.span_end is None else str(row.span_end),
+                )
+                for row in self.destination.execute_sql(spans_sql, self.schema)
+            ]
+            return self.sql_builder.build_stored_span_scope_sql(spans, column_type)
+        days_sql = self.sql_builder.build_batch_days_sql(source_filter)
+        days = [
+            None if row.batch_day is None else str(row.batch_day)
+            for row in self.destination.execute_sql(days_sql, self.schema)
+        ]
+        return self.sql_builder.build_stored_scope_sql(days, column_type)
 
     def _log_completed_run(
         self,

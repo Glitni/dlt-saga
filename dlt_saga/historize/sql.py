@@ -10,7 +10,7 @@ Adapts patterns from:
 """
 
 import logging
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta
 from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 
 from dlt_saga.destinations.base import MaterializationHints
@@ -65,25 +65,39 @@ def coalesce_day_ranges(
 ) -> List[Tuple[date, date]]:
     """Merge days, each widened by ``window_days``, into half-open date ranges.
 
-    Returns ``[(first_day, day_after_last), ...]`` in order. Ranges that touch
-    or overlap are merged; when more than ``max_ranges`` remain, the ones
-    separated by the smallest gaps are merged too, so a statement built from
-    them stays bounded however scattered the days are. Merging only ever
-    widens what is covered.
+    Returns ``[(first_day, day_after_last), ...]``, merged as
+    :func:`coalesce_ranges` describes.
     """
-    ranges: List[Tuple[date, date]] = []
-    for day in sorted(set(days)):
-        start = day - timedelta(days=window_days)
-        end = day + timedelta(days=window_days + 1)
-        if ranges and start <= ranges[-1][1]:
-            ranges[-1] = (ranges[-1][0], max(ranges[-1][1], end))
+    return coalesce_ranges(
+        [
+            (day - timedelta(days=window_days), day + timedelta(days=window_days + 1))
+            for day in set(days)
+        ],
+        max_ranges,
+    )
+
+
+def coalesce_ranges(
+    ranges: Sequence[Tuple[Any, Any]], max_ranges: int = STORED_SCOPE_MAX_RANGES
+) -> List[Tuple[Any, Any]]:
+    """Merge ``(start, end)`` ranges of dates or datetimes into as few as cover them.
+
+    Returned in order. Ranges that touch or overlap are merged; when more than
+    ``max_ranges`` remain, the ones separated by the smallest gaps are merged
+    too, so a statement built from them stays bounded however scattered the
+    ranges are. Merging only ever widens what is covered.
+    """
+    merged: List[Tuple[Any, Any]] = []
+    for start, end in sorted(ranges):
+        if merged and start <= merged[-1][1]:
+            merged[-1] = (merged[-1][0], max(merged[-1][1], end))
         else:
-            ranges.append((start, end))
-    while len(ranges) > max_ranges:
-        gaps = [ranges[i + 1][0] - ranges[i][1] for i in range(len(ranges) - 1)]
+            merged.append((start, end))
+    while len(merged) > max_ranges:
+        gaps = [merged[i + 1][0] - merged[i][1] for i in range(len(merged) - 1)]
         i = gaps.index(min(gaps))
-        ranges[i : i + 2] = [(ranges[i][0], ranges[i + 1][1])]
-    return ranges
+        merged[i : i + 2] = [(merged[i][0], merged[i + 1][1])]
+    return merged
 
 
 def null_pk_alias(index: int) -> str:
@@ -1257,12 +1271,12 @@ FROM _historize_incremental;
         return and_filter(self.filter_sql, scope)
 
     def build_batch_days_sql(self, source_filter: str) -> str:
-        """SQL listing the distinct days of ``partition_column`` in a batch.
+        """SQL listing the distinct days of the dedup window column in a batch.
 
         One row per day (NULL when the column is NULL), as text. What the
         stored-key check of a windowed insert_only batch is bounded by.
         """
-        day = f"CAST({self._q(self.config.partition_column)} AS DATE)"
+        day = f"CAST({self._q(self.config.dedup_column)} AS DATE)"
         return (
             f"SELECT DISTINCT {self.destination.cast_to_string(day)} AS batch_day "
             f"FROM {self.source_relation} WHERE {source_filter}"
@@ -1273,19 +1287,21 @@ FROM _historize_incremental;
     ) -> Optional[str]:
         """Predicate limiting the stored-key check to where a batch's keys can be.
 
-        ``batch_days`` are the days of ``partition_column`` the batch holds
-        (see :meth:`build_batch_days_sql`); the predicate covers them widened
-        by ``dedup_window_days``, as constant ranges on the column of target
+        ``batch_days`` are the days of the dedup window column
+        (``HistorizeConfig.dedup_column``) the batch holds (see
+        :meth:`build_batch_days_sql`); the predicate covers them widened by
+        ``dedup_window_days``, as constant ranges on the column of target
         alias ``t`` so the destination can prune by them. A NULL day adds the
         stored rows where the column is NULL. ``column_type`` is the column's
-        catalog type, which decides the literal the ranges are written in.
-        ``None`` when the batch holds no rows.
+        catalog type, which decides the literal the ranges are written in
+        (``Destination.temporal_literal_keyword``). ``None`` when the batch
+        holds no rows.
 
         Raises:
-            ValueError: ``partition_column`` is neither a date nor a timestamp.
+            ValueError: the column is neither a date nor a timestamp.
         """
-        column = f"t.{self._q(self.config.partition_column)}"
-        literal = self._day_literal_keyword(column_type)
+        column = f"t.{self._q(self.config.dedup_column)}"
+        literal = self.stored_scope_literal_keyword(column_type)
         days = [date.fromisoformat(d[:10]) for d in batch_days if d is not None]
         parts = [
             f"({column} >= {literal} '{start.isoformat()}' "
@@ -1298,20 +1314,80 @@ FROM _historize_incremental;
             parts.append(f"{column} IS NULL")
         return " OR ".join(parts) or None
 
-    def _day_literal_keyword(self, column_type: str) -> str:
-        """The literal keyword a day bound on ``partition_column`` is written with."""
-        kind = (column_type or "").strip().upper()
-        if kind == "DATE":
-            return "DATE"
-        if kind == "DATETIME":
-            return "DATETIME"
-        if kind.startswith("TIMESTAMP"):
-            return "TIMESTAMP"
+    def build_batch_spans_sql(self, source_filter: str) -> str:
+        """SQL giving the spans of dedup window column values a batch holds.
+
+        One row per day of the column: its lowest and highest value, widened
+        by ``dedup_window_hours`` and as text (both NULL where the column is
+        NULL). Per day, so a batch holding scattered days doesn't cover the
+        days between them. The widening is done here, on the column's own
+        type, so an hour is an elapsed hour on a zone-aware column.
+        """
+        col = self._q(self.config.dedup_column)
+        hours = int(self.config.dedup_window_hours or 0)
+        start = self.destination.cast_to_string(f"MIN({col}) - INTERVAL {hours} HOUR")
+        end = self.destination.cast_to_string(f"MAX({col}) + INTERVAL {hours} HOUR")
+        return (
+            f"SELECT {start} AS span_start, {end} AS span_end "
+            f"FROM {self.source_relation} WHERE {source_filter} "
+            f"GROUP BY CAST({col} AS DATE)"
+        )
+
+    def build_stored_span_scope_sql(
+        self,
+        batch_spans: Sequence[Tuple[Optional[str], Optional[str]]],
+        column_type: str,
+    ) -> Optional[str]:
+        """Predicate limiting the stored-key check to a batch's widened value spans.
+
+        The ``dedup_window_hours`` counterpart of :meth:`build_stored_scope_sql`:
+        ``batch_spans`` are the ``(span_start, span_end)`` rows of
+        :meth:`build_batch_spans_sql`, written as inclusive constant ranges on
+        the column of target alias ``t``. A NULL span adds the stored rows
+        where the column is NULL. ``None`` when the batch holds no rows.
+
+        Raises:
+            ValueError: the column is not a timestamp, or a span isn't a
+                timestamp the destination rendered as ISO text.
+        """
+        column = f"t.{self._q(self.config.dedup_column)}"
+        literal = self.stored_scope_literal_keyword(column_type)
+        spans = [
+            (datetime.fromisoformat(start), datetime.fromisoformat(end))
+            for start, end in batch_spans
+            if start is not None and end is not None
+        ]
+        parts = [
+            f"({column} >= {literal} '{start.isoformat(sep=' ')}' "
+            f"AND {column} <= {literal} '{end.isoformat(sep=' ')}')"
+            for start, end in coalesce_ranges(spans)
+        ]
+        if any(start is None for start, _ in batch_spans):
+            parts.append(f"{column} IS NULL")
+        return " OR ".join(parts) or None
+
+    def stored_scope_literal_keyword(self, column_type: str) -> str:
+        """The literal keyword a bound on the dedup window column is written with.
+
+        Raises:
+            ValueError: the column's type can't carry the configured window.
+        """
+        key = self.config.dedup_window_key
+        hourly = self.config.dedup_window_hours is not None
+        keyword = self.destination.temporal_literal_keyword(column_type or "")
+        if keyword and not (hourly and keyword == "DATE"):
+            return keyword
+        needed = "timestamp" if hourly else "date or timestamp"
+        alternative = (
+            "use dedup_window_days for a date column"
+            if hourly
+            else f"remove {key} to check the whole table"
+        )
         raise ValueError(
-            f"historize.dedup_window_days needs a date or timestamp "
-            f"partition_column, but '{self.config.partition_column}' is "
-            f"{column_type or 'of unknown type'}. Use such a column, or remove "
-            f"dedup_window_days to check the whole table."
+            f"historize.{key} needs a {needed} column to bound on, but "
+            f"'{self.config.dedup_column}' is "
+            f"{column_type or 'of unknown type'}. Use such a column, or "
+            f"{alternative}."
         )
 
     def build_insert_only_sql(

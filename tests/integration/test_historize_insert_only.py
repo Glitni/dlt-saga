@@ -355,6 +355,104 @@ class TestInsertOnlyWindow:
         assert stats["status"] == "failed"
         assert "date or timestamp" in stats["error"]
 
+    @pytest.mark.parametrize("window", ["dedup_window_days", "dedup_window_hours"])
+    def test_window_column_not_in_the_historized_table_is_refused(self, dest, window):
+        self._seed(dest)
+        stats = _runner(dest, dedup_window_column="file_date", **{window: 1}).run()
+
+        assert stats["status"] == "failed"
+        assert "which the historized table doesn't have" in stats["error"]
+
+    def test_window_column_missing_from_the_source_is_refused(self, dest):
+        self._seed(dest)
+        stats = _runner(
+            dest, dedup_window_column="not_a_column", dedup_window_days=1
+        ).run()
+
+        assert stats["status"] == "failed"
+        assert "doesn't have. Set dedup_window_column" in stats["error"]
+
+    @pytest.mark.parametrize("prunes_by_layout, warned", [(False, False), (True, True)])
+    def test_unpruned_window_warns_only_where_a_layout_could_prune(
+        self, dest, monkeypatch, caplog, prunes_by_layout, warned
+    ):
+        monkeypatch.setattr(dest, "supports_clustering", lambda: prunes_by_layout)
+        runner = _runner(dest, dedup_window_column="received_at", dedup_window_hours=1)
+
+        with caplog.at_level("WARNING"):
+            runner._warn_unpruned_dedup_window()
+
+        assert ("not clustered by" in caplog.text) is warned
+
+
+@pytest.mark.integration
+class TestInsertOnlyHourWindow:
+    WINDOW = {"dedup_window_column": "received_at", "dedup_window_hours": 2}
+
+    def _seed(self, dest, received_at):
+        _insert(dest, [(1, "first", "2026-01-10", received_at, "2026-01-10")])
+        _run(dest, **self.WINDOW)
+
+    def _deliver_again(self, dest, received_at, file_date):
+        _insert(
+            dest,
+            [(1, "again", "2026-01-10", received_at, file_date)],
+            ingested_at=file_date,
+        )
+        _run(dest, **self.WINDOW)
+
+    def test_duplicate_across_midnight_inside_the_window_is_not_stored_again(
+        self, dest
+    ):
+        self._seed(dest, "2026-01-10 23:30")
+
+        self._deliver_again(dest, "2026-01-11 00:45", "2026-01-11")
+
+        assert _payloads(dest) == [(1, "first")]
+
+    def test_duplicate_on_the_same_day_outside_the_window_is_stored_again(self, dest):
+        self._seed(dest, "2026-01-10 10:00")
+
+        self._deliver_again(dest, "2026-01-10 13:00", "2026-01-10 12:00")
+
+        assert _payloads(dest) == [(1, "first"), (1, "again")]
+
+    def test_stored_copy_exactly_at_the_window_edge_is_found(self, dest):
+        self._seed(dest, "2026-01-10 10:00")
+
+        self._deliver_again(dest, "2026-01-10 12:00", "2026-01-10 12:00")
+
+        assert _payloads(dest) == [(1, "first")]
+
+    def test_time_zone_aware_column_is_bounded_on_the_same_instants(self, dest):
+        dest.execute_sql("SET TimeZone = 'Europe/Oslo'", SCHEMA)
+        dest.execute_sql(
+            f'ALTER TABLE "{SCHEMA}"."{SOURCE_TABLE}" '
+            "ALTER received_at TYPE TIMESTAMP WITH TIME ZONE",
+            SCHEMA,
+        )
+        self._seed(dest, "2026-01-10 23:30")
+
+        self._deliver_again(dest, "2026-01-11 01:30", "2026-01-11")
+        self._deliver_again(dest, "2026-01-10 21:30", "2026-01-12")
+        assert _payloads(dest) == [(1, "first")]
+
+        self._deliver_again(dest, "2026-01-11 04:00", "2026-01-13")
+
+        assert _payloads(dest) == [(1, "first"), (1, "again")]
+
+    def test_date_window_column_is_refused(self, dest):
+        dest.execute_sql(
+            f'ALTER TABLE "{SCHEMA}"."{SOURCE_TABLE}" ALTER received_at TYPE DATE',
+            SCHEMA,
+        )
+        _insert(dest, [(1, "first", "2026-01-10", "2026-01-10", "2026-01-10")])
+
+        stats = _runner(dest, **self.WINDOW).run()
+
+        assert stats["status"] == "failed"
+        assert "needs a timestamp column" in stats["error"]
+
 
 @pytest.mark.integration
 class TestInsertOnlyPartialRefresh:

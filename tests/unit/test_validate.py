@@ -234,6 +234,26 @@ class TestValidatePipelineImpl:
         assert not result.is_valid
         assert any("primary_key" in e.lower() for e in result.errors)
 
+    def test_dedup_window_the_layout_cannot_prune_by_warns(self):
+        config = _make_config(
+            pipeline_group="streams",
+            table_name="streams__events",
+            config_dict={
+                "write_disposition": "historize",
+                "primary_key": ["id"],
+                "source_schema": "raw",
+                "source_table": "events",
+                "historize": {
+                    "strategy": "insert_only",
+                    "dedup_window_column": "event_time",
+                    "dedup_window_hours": 6,
+                },
+            },
+        )
+        result = validate_pipeline_config(config)
+        assert result.is_valid
+        assert any("not clustered by" in w for w in result.warnings)
+
 
 @pytest.mark.unit
 class TestValidateSourceConfig:

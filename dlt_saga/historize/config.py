@@ -214,14 +214,47 @@ class HistorizeConfig:
                 "strategy: insert_only only. Bounds the check for whether a key "
                 "is already stored. Unset (default): every key is checked "
                 "against the whole historized table, so a key is never stored "
-                "twice. Set to N (requires partition_column, a date or "
-                "timestamp): only rows whose partition_column falls on a day "
-                "the processed rows touch, widened by N days each way, are "
-                "checked — the read no longer grows with the table, and a "
-                "duplicate whose stored copy lies further away is stored "
-                "again. 0 is exact when duplicates always share the "
-                "partition_column value; otherwise size it from how far apart "
-                "duplicates occur in that column."
+                "twice. Set to N: only rows whose dedup_window_column (a date "
+                "or timestamp) falls on a day the processed rows touch, "
+                "widened by N days each way, are checked — the read no longer "
+                "grows with the table, and a duplicate whose stored copy lies "
+                "further away is stored again. 0 is exact when duplicates "
+                "always share the column's value; otherwise size it from how "
+                "far apart duplicates occur in that column."
+            ),
+            "minimum": 0,
+        },
+    )
+
+    dedup_window_column: Optional[str] = field(
+        default=None,
+        metadata={
+            "description": (
+                "strategy: insert_only only. The date or timestamp column "
+                "dedup_window_days / dedup_window_hours bound the stored-key "
+                "check on. Defaults to partition_column. Must be a column "
+                "carried into the historized table (not snapshot_column). The "
+                "window only reduces the read where the historized table "
+                "prunes by this column: partition or cluster on it."
+            )
+        },
+    )
+
+    dedup_window_hours: Optional[int] = field(
+        default=None,
+        metadata={
+            "description": (
+                "strategy: insert_only only; instead of dedup_window_days. "
+                "Bounds the check for whether a key is already stored by the "
+                "values of dedup_window_column (a timestamp) the processed "
+                "rows hold: only stored rows from N hours before their lowest "
+                "value to N hours after their highest are checked. A run "
+                "processing a short stretch of the column then checks that "
+                "stretch plus the window, not whole days, where the "
+                "historized table is laid out to prune by the column within "
+                "a day (clustered on it). A duplicate whose stored copy lies "
+                "further away is stored again. 0 is exact when duplicates "
+                "always share the column's value."
             ),
             "minimum": 0,
         },
@@ -675,6 +708,52 @@ class HistorizeConfig:
         return self.strategy == "insert_only"
 
     @property
+    def dedup_window_key(self) -> Optional[str]:
+        """The key bounding the insert_only stored-key check; None when unbounded."""
+        if self.dedup_window_hours is not None:
+            return "dedup_window_hours"
+        if self.dedup_window_days is not None:
+            return "dedup_window_days"
+        return None
+
+    @property
+    def dedup_column(self) -> Optional[str]:
+        """The column a dedup window bounds the stored-key check on."""
+        return self.dedup_window_column or self.partition_column
+
+    @property
+    def dedup_window_layout_warning(self) -> Optional[str]:
+        """Why the configured layout can't prune by the dedup window; None when it can.
+
+        A window on a column the historized table isn't laid out by reads as
+        much as no window and still misses the duplicates outside it. A day
+        window is pruned by partitioning or clustering on the column, an hour
+        window only by clustering.
+        """
+        key, column = self.dedup_window_key, self.dedup_column
+        if not key or not column:
+            return None
+        clustered = column.lower() in {c.lower() for c in self.cluster_columns or []}
+        partitioned = column.lower() == (self.partition_column or "").lower()
+        if clustered or (partitioned and self.dedup_window_days is not None):
+            return None
+        if self.dedup_window_hours is not None:
+            needed = "clustered"
+            reads = "whole days" if partitioned else "the whole table"
+            fix = f"Put '{column}' first in cluster_columns"
+            if partitioned:
+                fix += ", or use dedup_window_days"
+        else:
+            needed = "partitioned or clustered"
+            reads = "the whole table"
+            fix = f"Set partition_column to '{column}' or put it in cluster_columns"
+        return (
+            f"historize.{key} bounds the stored-key check on '{column}', which "
+            f"the historized table is not {needed} by: the check still reads "
+            f"{reads} and misses the duplicates outside the window. {fix}."
+        )
+
+    @property
     def has_validity_end(self) -> bool:
         """Whether a key has several versions, each closed by ``valid_to``."""
         return self.strategy == "scd2"
@@ -800,7 +879,12 @@ class HistorizeConfig:
 
     def _reject_insert_only_options(self) -> None:
         """Reject the keys that only tune an insert_only run."""
-        for key in ("dedup_window_days", "batch_max_rows"):
+        for key in (
+            "dedup_window_days",
+            "dedup_window_hours",
+            "dedup_window_column",
+            "batch_max_rows",
+        ):
             if getattr(self, key) is not None:
                 raise ValueError(
                     f"historize.{key} only applies to strategy: insert_only. "
@@ -828,7 +912,11 @@ class HistorizeConfig:
                     f"historize.{key} is not supported with strategy: "
                     f"insert_only — {reason}. Remove it, or use another strategy."
                 )
-        for key, minimum in (("dedup_window_days", 0), ("batch_max_rows", 1)):
+        for key, minimum in (
+            ("dedup_window_days", 0),
+            ("dedup_window_hours", 0),
+            ("batch_max_rows", 1),
+        ):
             value = getattr(self, key)
             if value is None:
                 continue
@@ -837,11 +925,23 @@ class HistorizeConfig:
                     f"historize.{key} must be an integer of at least {minimum}, "
                     f"got {value!r}"
                 )
-        if self.dedup_window_days is not None and not self.partition_column:
+        if self.dedup_window_days is not None and self.dedup_window_hours is not None:
             raise ValueError(
-                "historize.dedup_window_days bounds the stored-key check by "
-                "partition_column, which isn't set. Set partition_column, or "
-                "remove dedup_window_days to check the whole table."
+                "historize.dedup_window_days and historize.dedup_window_hours "
+                "both bound the stored-key check. Set one of them."
+            )
+        if self.dedup_window_key and not self.dedup_column:
+            raise ValueError(
+                f"historize.{self.dedup_window_key} bounds the stored-key check "
+                f"on a column, and none is named. Set dedup_window_column (it "
+                f"defaults to partition_column), or remove "
+                f"{self.dedup_window_key} to check the whole table."
+            )
+        if self.dedup_window_column and not self.dedup_window_key:
+            raise ValueError(
+                "historize.dedup_window_column names the column a dedup window "
+                "bounds on, and no window is set. Set dedup_window_days or "
+                "dedup_window_hours, or remove it."
             )
 
     def _validate_column_identifiers(self):
@@ -858,6 +958,7 @@ class HistorizeConfig:
             "valid_to_column",
             "is_deleted_column",
             "partition_column",
+            "dedup_window_column",
         ):
             value = getattr(self, attr)
             if value is not None and not _SQL_IDENT.match(value):

@@ -241,9 +241,27 @@ historize:
 **Bounding the stored-key check (`dedup_window_days`):**
 
 - Unset: every key is checked against the whole historized table, so a key is never stored twice. The read grows with the table (key columns only).
-- Set to N (requires `partition_column`, a date or timestamp): only stored rows whose `partition_column` falls on a day the processed rows touch, widened by N days each way, are checked. A duplicate whose stored copy lies further away is stored again.
-- `0` is exact when duplicates always share the `partition_column` value (a timestamp that is part of the record). For a column that differs between duplicates, size the window from how far apart they occur.
+- Set to N: only stored rows whose window column falls on a day the processed rows touch, widened by N days each way, are checked. A duplicate whose stored copy lies further away is stored again.
+- `0` is exact when duplicates always share the window column's value (a timestamp that is part of the record). For a column that differs between duplicates, size the window from how far apart they occur.
 - The bound is a range on the column's values, so it applies whatever the partition granularity.
+
+**The column the window bounds on (`dedup_window_column`):** a date or timestamp column that is carried into the historized table, so not `snapshot_column`. It defaults to `partition_column`; name it when the table is not partitioned on that column, such as a table that is only clustered. The window reduces the read only where the historized table prunes by the column, so partition or cluster on it. A run and `saga validate` warn when the configured `partition_column` and `cluster_columns` don't cover it: such a window reads as much as none and still misses the duplicates outside it.
+
+**A window in hours (`dedup_window_hours`):** use it instead of `dedup_window_days` when a run processes a short stretch of the window column and duplicates lie hours apart, not days. A day window always covers whole days: a run every 15 minutes with `dedup_window_days: 1` checks three days of keys each time, and `0` misses a duplicate on the other side of midnight.
+
+```yaml
+historize:
+  strategy: insert_only
+  snapshot_column: delivered_at
+  cluster_columns: [event_time]
+  dedup_window_column: event_time
+  dedup_window_hours: 6
+```
+
+- Set to N (the window column must be a timestamp): only stored rows from N hours before the lowest value of the column the processed rows hold to N hours after the highest are checked. Rows spread over several days give one such range per day.
+- It never checks more than `dedup_window_days` would for the same distance, and `0` is exact when duplicates always share the column's value.
+- The read only shrinks where the historized table can prune by the column within a day. Put it first in `cluster_columns`; with day partitions alone, each run still reads the whole days the range touches.
+- Set one of the two window keys, not both.
 
 **Batches (`batch_max_rows`):** unset, a run processes all its snapshots in one statement. Set, a run with much to process (a first run, a `--full-refresh`, a backlog) splits its snapshots into consecutive batches of at most that many source rows. Each batch is recorded when it completes, so an interrupted run resumes after the last finished batch. A single snapshot larger than the limit is one batch. Size it from what one statement handles on your destination for rows of your width.
 
@@ -253,7 +271,7 @@ historize:
 
 **Source layout:** every batch reads a `snapshot_column` range, so lay the source table out to prune by it. Partition it on that column, and where a run's batch is smaller than a partition (frequent runs over daily partitions), cluster on it as well, or each run reads the whole current partition.
 
-**Not supported with `insert_only`:** `order_by`, `track_columns`, `ignore_columns`, `track_deletions: true`, `merge_key`, and a renamed `valid_to_column` or `is_deleted_column`. `delivery` has no effect. `dedup_window_days` and `batch_max_rows` are rejected under the other strategies, and changing them needs no rebuild.
+**Not supported with `insert_only`:** `order_by`, `track_columns`, `ignore_columns`, `track_deletions: true`, `merge_key`, and a renamed `valid_to_column` or `is_deleted_column`. `delivery` has no effect. `dedup_window_days`, `dedup_window_hours`, `dedup_window_column` and `batch_max_rows` are rejected under the other strategies, and changing them needs no rebuild.
 
 ---
 
@@ -266,7 +284,9 @@ historize:
 | `snapshot_date_regex` | top-level | — | Regex to extract snapshot date from file paths (filesystem only) |
 | `snapshot_date_format` | top-level | — | `strptime` format for the extracted date string |
 | `strategy` | `historize:` | `scd2` | `scd2` keeps every version; `scd1` keeps only the latest version per key; `insert_only` stores each key once, as first delivered. See [SCD1: latest version per key](#scd1-latest-version-per-key) and [Insert-only: each key once](#insert-only-each-key-once) |
-| `dedup_window_days` | `historize:` | unset | `insert_only` only: check for a stored key only within this many days of the processed rows' `partition_column` values. Unset checks the whole table |
+| `dedup_window_days` | `historize:` | unset | `insert_only` only: check for a stored key only within this many days of the processed rows' `dedup_window_column` values. Unset checks the whole table |
+| `dedup_window_hours` | `historize:` | unset | `insert_only` only, instead of `dedup_window_days`: check for a stored key only within this many hours of the processed rows' `dedup_window_column` values (a timestamp) |
+| `dedup_window_column` | `historize:` | `partition_column` | `insert_only` only: the date or timestamp column a dedup window bounds on. Must be carried into the historized table |
 | `batch_max_rows` | `historize:` | unset | `insert_only` only: most source rows processed per statement; a larger run is split into recorded batches. Unset processes a run in one statement |
 | `order_by` | `historize:` | `[snapshot_column]` | `scd1` only: columns ranking a key's versions, highest wins. With `track_deletions: true` it must start with `snapshot_column` |
 | `snapshot_column` | `historize:` | `_dlt_ingested_at` | Column identifying each delivery (a complete snapshot under `delivery: full`); its value becomes `_dlt_valid_from` |
