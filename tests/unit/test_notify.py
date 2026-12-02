@@ -22,6 +22,7 @@ from dlt_saga.notify import (
     SweepContext,
     apply_current_configs,
     collect_unreported,
+    fill_stored_configs,
     mark_reported,
     read_last_sweep,
     record_sweep,
@@ -71,7 +72,7 @@ def _manager(rows, excluded=0, last_swept_at=None):
     """An ExecutionPlanManager double that returns *rows* for the sweep query."""
     manager = MagicMock()
     manager.schema = "dlt_orchestration"
-    manager.plans_view_id = "proj.ds.plans_view"
+    manager.plans_table_id = "proj.ds.plans"
     manager.executions_table_id = "proj.ds.executions"
     d = manager.destination
     d.escape_string_literal.side_effect = lambda s: str(s).replace("'", "''")
@@ -1423,7 +1424,7 @@ class TestLastSweepTime:
 
         statements = [c.args[0] for c in manager.destination.execute_sql.call_args_list]
         assert "swept_at" in statements[0]
-        assert "FROM proj.ds.plans_view" in statements[-1]
+        assert "FROM proj.ds.plans " in statements[-1]
 
 
 @pytest.mark.unit
@@ -1438,13 +1439,46 @@ class TestHistoryRead:
         assert "WHERE e.created_at >= CURRENT_TIMESTAMP() - 3 DAY" in sql
         assert "(e.notified_at IS NULL)      AS reportable" in sql
 
-    def test_stored_config_is_only_fetched_for_reportable_rows(self):
+    def test_stored_config_is_not_read_by_the_sweep(self):
         manager = _manager([])
 
         collect_unreported(manager)
 
         sql = manager.destination.execute_sql.call_args_list[-1][0][0]
-        assert "CASE WHEN e.notified_at IS NULL THEN p.config_json ELSE NULL END" in sql
+        assert "config_json" not in sql
+
+    def test_plan_rows_are_bounded_on_their_partition_column(self):
+        """A day beyond the window, since the two tables are stamped separately."""
+        manager = _manager([])
+
+        collect_unreported(manager, since_days=3)
+
+        sql = manager.destination.execute_sql.call_args_list[-1][0][0]
+        assert (
+            "FROM proj.ds.plans WHERE log_timestamp >= CURRENT_TIMESTAMP() - 4 DAY"
+            in sql
+        )
+        assert "plans_view" not in sql
+
+    def test_claim_state_is_read_for_every_row(self):
+        """What tells a continuing failure from a new one."""
+        manager = _manager([])
+
+        collect_unreported(manager)
+
+        sql = manager.destination.execute_sql.call_args_list[-1][0][0]
+        assert "e.notified_at       AS notified_at" in sql
+
+    def test_named_execution_is_read_even_when_older_than_the_window(self):
+        manager = _manager([])
+
+        collect_unreported(manager, execution_id="abc-123", since_days=3)
+
+        sql = manager.destination.execute_sql.call_args_list[-1][0][0]
+        assert (
+            "WHERE execution_id = 'abc-123' "
+            "AND log_timestamp < CURRENT_TIMESTAMP() - 4 DAY" in sql
+        )
 
     def test_execution_id_still_reads_the_window_for_state(self):
         manager = _manager([])
@@ -1454,3 +1488,52 @@ class TestHistoryRead:
         sql = manager.destination.execute_sql.call_args_list[-1][0][0]
         assert "(e.execution_id = 'abc-123' OR e.created_at >=" in sql
         assert "(e.execution_id = 'abc-123')      AS reportable" in sql
+
+
+@pytest.mark.unit
+class TestStoredConfigs:
+    """The plan row's copy is read only for an outcome that has no config."""
+
+    def _ctx(self, **outcome):
+        return SweepContext(
+            environment="prod",
+            since_days=7,
+            execution_ids=["e1"],
+            outcomes=[
+                PipelineOutcome(
+                    pipeline_name="shop__orders",
+                    table_name="orders",
+                    pipeline_type="shop",
+                    failures=1,
+                    **outcome,
+                )
+            ],
+        )
+
+    def test_no_query_when_every_outcome_has_a_config(self):
+        manager = _manager([])
+        ctx = self._ctx(config_dict={"pipeline_name": "shop__orders"})
+
+        fill_stored_configs(manager, ctx)
+
+        manager.destination.execute_sql.assert_not_called()
+
+    def test_latest_non_empty_copy_is_used(self):
+        stored = {"pipeline_name": "shop__orders_v2", "tags": ["daily"]}
+        manager = _manager(
+            [
+                _row("e1", "shop__orders", "failed", config=stored),
+                _row("e2", "shop__orders", "failed", config={}),
+                _row("e2", "shop__returns", "failed"),
+            ]
+        )
+        ctx = self._ctx()
+
+        fill_stored_configs(manager, ctx, since_days=3)
+
+        (outcome,) = ctx.outcomes
+        assert outcome.config_dict == stored
+        assert outcome.pipeline_name == "shop__orders_v2"
+        sql = manager.destination.execute_sql.call_args[0][0]
+        assert "log_timestamp >= CURRENT_TIMESTAMP() - 4 DAY" in sql
+        assert "table_name IN ('orders')" in sql

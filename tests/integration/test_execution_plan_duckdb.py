@@ -57,6 +57,67 @@ class TestStoredConfigRoundTrip:
         assert assigned.config_dict["note"] == config.config_dict["note"]
         assert list(assigned.config_dict["columns"]) == ["zeta", "app_id"]
 
+    def test_worker_writes_its_statuses_without_reading_the_plan_again(
+        self, duckdb_destination
+    ):
+        manager = ExecutionPlanManager(duckdb_destination, ORCHESTRATION_SCHEMA)
+        manager.ensure_table_exists()
+        config = _config()
+        execution_id = manager.create_execution_plan([config])
+        manager.get_task_assignment(execution_id, 0)
+
+        statements = []
+        execute = duckdb_destination.execute_sql
+
+        def recording(sql, *args, **kwargs):
+            statements.append(sql)
+            return execute(sql, *args, **kwargs)
+
+        duckdb_destination.execute_sql = recording
+        try:
+            manager.update_task_status(execution_id, 0, "running")
+            manager.record_pipeline_outcomes(
+                execution_id, 0, {config.identifier: ("completed", None)}
+            )
+        finally:
+            duckdb_destination.execute_sql = execute
+
+        assert len(statements) == 2
+        assert all("INSERT INTO" in sql for sql in statements)
+        (row,) = execute(
+            f"SELECT status, started_at, completed_at FROM {manager.plans_view_id} "
+            f"WHERE execution_id = '{execution_id}'",
+            ORCHESTRATION_SCHEMA,
+        )
+        assert row.status == "completed"
+        assert row.started_at is not None
+        assert row.started_at <= row.completed_at
+
+    def test_report_reads_the_runs_without_the_stored_config(self, duckdb_destination):
+        from dlt_saga.report.collector import _query_orchestration_runs
+
+        manager = ExecutionPlanManager(duckdb_destination, ORCHESTRATION_SCHEMA)
+        manager.ensure_table_exists()
+        execution_id = manager.create_execution_plan([_config()])
+
+        statements = []
+        execute = duckdb_destination.execute_sql
+
+        def recording(sql, *args, **kwargs):
+            statements.append(sql)
+            return execute(sql, *args, **kwargs)
+
+        duckdb_destination.execute_sql = recording
+        try:
+            runs = _query_orchestration_runs(
+                duckdb_destination, ORCHESTRATION_SCHEMA, days=7
+            )
+        finally:
+            duckdb_destination.execute_sql = execute
+
+        assert [run.execution_id for run in runs] == [execution_id]
+        assert 'EXCLUDE ("config_json")' in statements[-1]
+
     def test_notify_reads_the_stored_cell(self, duckdb_destination):
         manager = ExecutionPlanManager(duckdb_destination, ORCHESTRATION_SCHEMA)
         manager.ensure_table_exists()

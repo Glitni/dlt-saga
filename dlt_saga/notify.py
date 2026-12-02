@@ -96,6 +96,14 @@ _IN_FLIGHT_HOURS = 24
 
 DEFAULT_SINCE_DAYS = 7
 
+# How far before the window's start the plans table is read. An execution's
+# plan rows are written at or after its ``created_at``, by a different statement
+# and possibly a different process, so the bound on their partition column
+# leaves room for the two clocks to disagree.
+_PLAN_ROW_MARGIN_DAYS = 1
+
+_PLAN_KEY_SQL = "execution_id, task_index, pipeline_identifier"
+
 # Executions claimed per UPDATE. The statement inlines one literal per id,
 # and statement size must not scale with how much a sweep covered — the same
 # reason historize batches snapshots by range rather than by value list.
@@ -319,13 +327,32 @@ def collect_unreported(
     # the claimed ones are what tells a continuing failure from a new one
     # (see "A pipeline's previous state is derived, not stored" above). Which
     # rows are *reported* is still decided by the SQL predicate, returned per
-    # row as `reportable`, and the stored config — the one wide column — is
-    # only fetched for those.
+    # row as `reportable`. The stored config, the one wide column, is not read
+    # here at all (see fill_stored_configs).
     cutoff = d.timestamp_n_days_ago(since_days)
     where = f"e.created_at >= {cutoff}"
+    # The plans table is read directly, bounded on its partition column, and
+    # deduplicated here: the latest-per-key view has no such bound, so reading
+    # through it scans every partition on every sweep.
+    plan_columns = (
+        f"{_PLAN_KEY_SQL}, pipeline_type, table_name, status, error_message, "
+        "log_timestamp"
+    )
+    plan_bound = d.timestamp_n_days_ago(since_days + _PLAN_ROW_MARGIN_DAYS)
+    plan_rows = (
+        f"SELECT {plan_columns} FROM {manager.plans_table_id} "
+        f"WHERE log_timestamp >= {plan_bound}"
+    )
     if execution_id:
-        reportable = f"e.execution_id = '{d.escape_string_literal(execution_id)}'"
+        safe_id = d.escape_string_literal(execution_id)
+        reportable = f"e.execution_id = '{safe_id}'"
         where = f"({reportable} OR {where})"
+        # The named execution may predate the window; its rows are found
+        # through the table's clustering on execution_id.
+        plan_rows += (
+            f" UNION ALL SELECT {plan_columns} FROM {manager.plans_table_id} "
+            f"WHERE execution_id = '{safe_id}' AND log_timestamp < {plan_bound}"
+        )
     elif force:
         reportable = "TRUE"
     else:
@@ -349,14 +376,19 @@ def collect_unreported(
                 p.table_name        AS table_name,
                 p.status            AS status,
                 p.error_message     AS error_message,
-                CASE WHEN {reportable} THEN p.config_json ELSE NULL END
-                                    AS config_json,
                 p.log_timestamp     AS log_timestamp,
                 e.command           AS command,
                 e.environment       AS environment,
                 e.created_at        AS created_at,
+                e.notified_at       AS notified_at,
                 ({reportable})      AS reportable
-            FROM {manager.plans_view_id} AS p
+            FROM (
+                SELECT * FROM ({plan_rows}) AS r
+                WHERE TRUE
+                QUALIFY ROW_NUMBER() OVER (
+                    PARTITION BY {_PLAN_KEY_SQL} ORDER BY log_timestamp DESC
+                ) = 1
+            ) AS p
             JOIN {manager.executions_table_id} AS e
               ON p.execution_id = e.execution_id
             WHERE {where}
@@ -591,6 +623,61 @@ def apply_current_configs(
             "pipeline_name": config.pipeline_name,
         }
         outcome.pipeline_name = config.pipeline_name
+
+
+def fill_stored_configs(
+    manager: Any, ctx: SweepContext, since_days: int = DEFAULT_SINCE_DAYS
+) -> None:
+    """Give outcomes without a config the copy their plan rows store.
+
+    For a pipeline that is no longer configured, or when no current configs
+    were supplied. The sweep query leaves ``config_json`` out because it is
+    the plans table's one wide column and almost never needed: this reads it
+    only when such an outcome exists, for the sweep's window, and keeps each
+    pipeline's most recent non-empty copy (a local run stores none).
+
+    Args:
+        manager: An :class:`ExecutionPlanManager` for the orchestration schema.
+        ctx: The sweep to update in place.
+        since_days: The window the sweep read.
+    """
+    missing = {
+        _outcome_key(outcome): outcome
+        for outcome in ctx.outcomes
+        if not outcome.config_dict
+    }
+    if not missing:
+        return
+    d = manager.destination
+    tables = ", ".join(
+        f"'{d.escape_string_literal(name)}'"
+        for name in sorted({outcome.table_name for outcome in missing.values()})
+    )
+    bound = d.timestamp_n_days_ago(since_days + _PLAN_ROW_MARGIN_DAYS)
+    rows = d.execute_sql(
+        f"""
+        SELECT pipeline_type, table_name, config_json
+        FROM {manager.plans_table_id}
+        WHERE log_timestamp >= {bound} AND table_name IN ({tables})
+        ORDER BY log_timestamp
+        """,
+        manager.schema,
+    )
+    for row in rows:
+        outcome = missing.get(_pipeline_key(row))
+        config = _as_dict(getattr(row, "config_json", None))
+        if outcome is None or not config:
+            continue
+        outcome.config_dict = config
+        if config.get("pipeline_name"):
+            outcome.pipeline_name = str(config["pipeline_name"])
+
+
+def _outcome_key(outcome: PipelineOutcome) -> tuple:
+    """The key :func:`_pipeline_key` gives the rows an outcome was built from."""
+    from dlt_saga.report.collector import pipeline_key
+
+    return pipeline_key(outcome.pipeline_type, outcome.table_name)
 
 
 def mark_reported(manager: Any, execution_ids: List[str]) -> int:
@@ -849,6 +936,7 @@ def run_notify(
 
     if config_sets is not None:
         apply_current_configs(ctx, config_sets)
+    fill_stored_configs(manager, ctx, since_days)
 
     scope = _describe_scope(
         len(ctx.execution_ids),
