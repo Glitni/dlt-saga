@@ -1317,11 +1317,12 @@ FROM _historize_incremental;
     def build_batch_spans_sql(self, source_filter: str) -> str:
         """SQL giving the spans of dedup window column values a batch holds.
 
-        One row per day of the column: its lowest and highest value, widened
+        One row per hour of the column: its lowest and highest value, widened
         by ``dedup_window_hours`` and as text (both NULL where the column is
-        NULL). Per day, so a batch holding scattered days doesn't cover the
-        days between them. The widening is done here, on the column's own
-        type, so an hour is an elapsed hour on a zone-aware column.
+        NULL). Per hour, so a batch holding a few rows far from the rest
+        doesn't cover the stretch between them. The widening is done here, on
+        the column's own type, so an hour is an elapsed hour on a zone-aware
+        column.
         """
         col = self._q(self.config.dedup_column)
         hours = int(self.config.dedup_window_hours or 0)
@@ -1330,7 +1331,7 @@ FROM _historize_incremental;
         return (
             f"SELECT {start} AS span_start, {end} AS span_end "
             f"FROM {self.source_relation} WHERE {source_filter} "
-            f"GROUP BY CAST({col} AS DATE)"
+            f"GROUP BY CAST({col} AS DATE), EXTRACT(HOUR FROM {col})"
         )
 
     def build_stored_span_scope_sql(

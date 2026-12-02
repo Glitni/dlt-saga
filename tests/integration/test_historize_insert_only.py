@@ -8,6 +8,7 @@ the same file or a later one, with another ``received_at``.
 
 import pytest
 
+from dlt_saga.destinations.base import TableLayout
 from dlt_saga.destinations.duckdb.config import DuckDBDestinationConfig
 from dlt_saga.destinations.duckdb.destination import DuckDBDestination
 from dlt_saga.historize.config import HistorizeConfig
@@ -380,7 +381,27 @@ class TestInsertOnlyWindow:
         runner = _runner(dest, dedup_window_column="received_at", dedup_window_hours=1)
 
         with caplog.at_level("WARNING"):
-            runner._warn_unpruned_dedup_window()
+            runner._warn_unpruned_dedup_window(None)
+
+        assert ("not clustered by" in caplog.text) is warned
+
+    @pytest.mark.parametrize(
+        "cluster_columns, warned", [(["received_at"], False), (["id"], True)]
+    )
+    def test_unpruned_window_is_judged_by_the_layout_the_table_has(
+        self, dest, monkeypatch, caplog, cluster_columns, warned
+    ):
+        monkeypatch.setattr(dest, "supports_clustering", lambda: True)
+        monkeypatch.setattr(dest, "supports_clustering_reconcile", lambda: True)
+        monkeypatch.setattr(
+            dest,
+            "get_table_layout",
+            lambda schema, table: TableLayout(cluster_columns=cluster_columns),
+        )
+        runner = _runner(dest, dedup_window_column="received_at", dedup_window_hours=1)
+
+        with caplog.at_level("WARNING"):
+            runner._reconcile_layout()
 
         assert ("not clustered by" in caplog.text) is warned
 
@@ -440,6 +461,35 @@ class TestInsertOnlyHourWindow:
         self._deliver_again(dest, "2026-01-11 04:00", "2026-01-13")
 
         assert _payloads(dest) == [(1, "first"), (1, "again")]
+
+    def test_rows_hours_apart_are_each_checked_around_their_own_hour(self, dest):
+        window = {"dedup_window_column": "received_at", "dedup_window_hours": 0}
+        _insert(
+            dest,
+            [
+                (1, "first", "2026-01-10", "2026-01-10 12:00", "2026-01-10"),
+                (2, "kept", "2026-01-10", "2026-01-10 12:30", "2026-01-10"),
+            ],
+        )
+        _run(dest, **window)
+
+        _insert(
+            dest,
+            [
+                (1, "again", "2026-01-10", "2026-01-10 12:00", "2026-01-11"),
+                (2, "moved", "2026-01-10", "2026-01-10 03:00", "2026-01-11"),
+                (3, "late", "2026-01-10", "2026-01-10 21:00", "2026-01-11"),
+            ],
+            ingested_at="2026-01-11 00:00",
+        )
+        _run(dest, **window)
+
+        assert sorted(_payloads(dest)) == [
+            (1, "first"),
+            (2, "kept"),
+            (2, "moved"),
+            (3, "late"),
+        ]
 
     def test_date_window_column_is_refused(self, dest):
         dest.execute_sql(

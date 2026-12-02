@@ -245,7 +245,7 @@ historize:
 - `0` is exact when duplicates always share the window column's value (a timestamp that is part of the record). For a column that differs between duplicates, size the window from how far apart they occur.
 - The bound is a range on the column's values, so it applies whatever the partition granularity.
 
-**The column the window bounds on (`dedup_window_column`):** a date or timestamp column that is carried into the historized table, so not `snapshot_column`. It defaults to `partition_column`; name it when the table is not partitioned on that column, such as a table that is only clustered. The window reduces the read only where the historized table prunes by the column, so partition or cluster on it. A run and `saga validate` warn when the configured `partition_column` and `cluster_columns` don't cover it: such a window reads as much as none and still misses the duplicates outside it.
+**The column the window bounds on (`dedup_window_column`):** a date or timestamp column that is carried into the historized table, so not `snapshot_column`. It defaults to `partition_column`; name it when the table is not partitioned on that column, such as a table that is only clustered. The window reduces the read only where the historized table prunes by the column, so partition or cluster on it. A run warns when the historized table is not laid out by it, and `saga validate` when the configured `partition_column` and `cluster_columns` don't cover it: such a window reads as much as none and still misses the duplicates outside it.
 
 **A window in hours (`dedup_window_hours`):** use it instead of `dedup_window_days` when a run processes a short stretch of the window column and duplicates lie hours apart, not days. A day window always covers whole days: a run every 15 minutes with `dedup_window_days: 1` checks three days of keys each time, and `0` misses a duplicate on the other side of midnight.
 
@@ -258,7 +258,7 @@ historize:
   dedup_window_hours: 6
 ```
 
-- Set to N (the window column must be a timestamp): only stored rows from N hours before the lowest value of the column the processed rows hold to N hours after the highest are checked. Rows spread over several days give one such range per day.
+- Set to N (the window column must be a timestamp): only stored rows from N hours before the lowest value of the column the processed rows hold to N hours after the highest are checked. The ranges are taken per hour of the column, so a few rows far from the rest (earlier the same day, or days back) don't make the check cover the stretch between them.
 - It never checks more than `dedup_window_days` would for the same distance, and `0` is exact when duplicates always share the column's value.
 - The read only shrinks where the historized table can prune by the column within a day. Put it first in `cluster_columns`; with day partitions alone, each run still reads the whole days the range touches.
 - Set one of the two window keys, not both.
