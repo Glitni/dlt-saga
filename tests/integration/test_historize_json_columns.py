@@ -183,7 +183,7 @@ class TestExtraction:
             ],
         )
         with caplog.at_level(logging.WARNING):
-            _run(dest)
+            _run(dest, detect_failed_casts=True)
 
         rows = _rows(dest)
         assert [r["user_id"] for r in rows] == [None, None, None, "u4"]
@@ -206,7 +206,7 @@ class TestExtraction:
             [(1, _event({"nested": "object"}, amount={"v": 1}), "2026-01-01", 1)],
         )
         with caplog.at_level(logging.WARNING):
-            _run(dest)
+            _run(dest, detect_failed_casts=True)
 
         (row,) = _rows(dest)
         assert json.loads(row["user_id"]) == {"nested": "object"}
@@ -316,6 +316,9 @@ class TestArrayElementSelector:
         pages = [json.loads(r["page"]) if r["page"] else None for r in rows]
         assert pages == [{"url": "/a"}, {"url": "/b"}, None, None]
         assert _target_types(dest)["words"] == "BIGINT"
+        # The element two entries share is selected once, in a column of its
+        # own that stays out of the historized table.
+        assert not [col for col in rows[0] if col.startswith("_saga_")]
 
     def test_derived_key_and_filter(self, dest):
         _insert(
@@ -344,7 +347,7 @@ class TestArrayElementSelector:
             [(1, _tagged(("vendor/article/1", {"words": "many"})), "2026-01-01", 1)],
         )
         with caplog.at_level(logging.WARNING):
-            _run(dest, json_columns=SELECTOR_COLUMNS)
+            _run(dest, json_columns=SELECTOR_COLUMNS, detect_failed_casts=True)
         assert any(
             "'words'" in r.getMessage()
             and "payload.data[schema matches '^vendor/article/'].data.words"
@@ -485,11 +488,18 @@ class TestScd2:
         _run(dest)
         _insert(dest, [(1, _event("u1", amount="x"), "2026-01-02 00:00:00", 2)])
         with caplog.at_level(logging.WARNING):
-            _run(dest)
+            _run(dest, detect_failed_casts=True)
         warnings = [
             r.getMessage() for r in caplog.records if r.levelno == logging.WARNING
         ]
         assert any("'amount'" in w for w in warnings)
+
+    def test_failed_conversions_are_not_looked_for_by_default(self, dest, caplog):
+        _insert(dest, [(1, _event("u1", amount="x"), "2026-01-01 00:00:00", 1)])
+        with caplog.at_level(logging.WARNING):
+            _run(dest)
+        assert [r["amount"] for r in _rows(dest)] == [None]
+        assert not [r for r in caplog.records if "don't convert" in r.getMessage()]
 
     def test_partial_refresh(self, dest, caplog):
         _insert(
@@ -501,7 +511,7 @@ class TestScd2:
         )
         _run(dest)
         with caplog.at_level(logging.WARNING):
-            stats = _run(dest, partial_refresh=True)
+            stats = _run(dest, partial_refresh=True, detect_failed_casts=True)
         assert stats["mode"] == "partial_refresh"
         assert [r["tenant"] for r in _rows(dest)] == ["t1", "t2"]
         warnings = [
@@ -560,6 +570,26 @@ class TestScd2:
         rows = _rows(dest)
         assert [r["tenant"] for r in rows] == ["t1", "t2"]
         assert rows[1]["_dlt_valid_from"] == datetime(2026, 1, 6)
+
+    def test_scans_read_the_table_when_they_need_no_derived_column(self, dest):
+        _insert(dest, [(1, _event("u1"), "2026-01-01 00:00:00", 1)])
+        runner = _runner(dest)
+        assert runner.run()["status"] == "completed"
+
+        assert runner.scan_relation == runner.source_table_id
+        assert runner.source_relation != runner.source_table_id
+
+    def test_scans_derive_only_the_columns_they_read(self, dest):
+        _insert(
+            dest,
+            [(1, _event("u1", event_time="2026-01-05T00:00:00Z"), "2026-01-10", 1)],
+        )
+        runner = _runner(dest, snapshot_column="event_time", track_deletions=False)
+        assert runner.run()["status"] == "completed"
+
+        assert '"event_time"' in runner.scan_relation
+        assert '"tenant"' not in runner.scan_relation
+        assert '"tenant"' in runner.source_relation
 
 
 @pytest.mark.integration
@@ -735,12 +765,14 @@ class TestConfigChange:
     def test_historize_from_probes_only_its_window(self, dest, caplog):
         _insert(dest, [(1, _event("u1", amount="many"), "2026-01-01 00:00:00", 1)])
         with caplog.at_level(logging.WARNING):
-            _run(dest)
+            _run(dest, detect_failed_casts=True)
         assert any("'amount'" in r.getMessage() for r in caplog.records)
 
         _insert(dest, [(1, _event("u1", amount=5), "2026-01-02 00:00:00", 2)])
         caplog.clear()
         with caplog.at_level(logging.WARNING):
-            stats = _run(dest, historize_from="2026-01-02 00:00:00")
+            stats = _run(
+                dest, historize_from="2026-01-02 00:00:00", detect_failed_casts=True
+            )
         assert stats["mode"] == "partial_refresh"
         assert not [r for r in caplog.records if "'amount'" in r.getMessage()]

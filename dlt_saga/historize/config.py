@@ -482,6 +482,21 @@ class HistorizeConfig:
         },
     )
 
+    detect_failed_casts: bool = field(
+        default=False,
+        metadata={
+            "description": (
+                "Whether to look for json_columns values that are present but "
+                "don't convert to their data_type (they are written as NULL "
+                "either way) and warn naming the column. Off by default: the "
+                "check reads the JSON columns of every row a run processes a "
+                "second time, which on a large source costs about as much as "
+                "the run itself. Turn it on while settling a config's types, "
+                "or on a small source."
+            )
+        },
+    )
+
     detect_late_arrivals: Optional[bool] = field(
         default=None,
         metadata={
