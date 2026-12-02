@@ -49,9 +49,7 @@ class TestFailedFileShadowing:
         uri = "gs://b/ok.parquet"
         rows = [(uri, "20240101", 1)]
         load_ids, started = state_manager.record_loads_started_bulk("p", rows)
-        state_manager.record_loads_success_bulk(
-            "p", rows, load_ids, "job", {}, {}, started
-        )
+        state_manager.record_loads_success_bulk("p", rows, load_ids, "job", {}, started)
         assert (uri, 1) in state_manager.get_loaded_uri_generations("p")
 
     def test_fresh_started_row_is_in_progress(self, state_manager):
@@ -69,7 +67,7 @@ class TestFailedFileShadowing:
         uri = "gs://b/versioned.parquet"
         g1 = [(uri, "20240101", 1)]
         ids1, s1 = state_manager.record_loads_started_bulk("p", g1)
-        state_manager.record_loads_success_bulk("p", g1, ids1, "job", {}, {}, s1)
+        state_manager.record_loads_success_bulk("p", g1, ids1, "job", {}, s1)
         g2 = [(uri, "20240102", 2)]
         ids2, s2 = state_manager.record_loads_started_bulk("p", g2)
         state_manager.record_loads_failed_bulk(
@@ -90,9 +88,7 @@ class TestGetLoadedLoadIds:
         loaded = [("gs://b/ok.parquet", "20240101", 1)]
         failed = [("gs://b/bad.parquet", "20240102", 1)]
         ids_ok, s_ok = state_manager.record_loads_started_bulk("p", loaded)
-        state_manager.record_loads_success_bulk(
-            "p", loaded, ids_ok, "job", {}, {}, s_ok
-        )
+        state_manager.record_loads_success_bulk("p", loaded, ids_ok, "job", {}, s_ok)
         ids_bad, s_bad = state_manager.record_loads_started_bulk("p", failed)
         state_manager.record_loads_failed_bulk(
             "p", failed, ids_bad, error="boom", started_at=s_bad
@@ -106,3 +102,13 @@ class TestGetLoadedLoadIds:
         assert load_ids == expected
         assert make_load_id("p", "gs://b/ok.parquet", 1) in load_ids
         assert make_load_id("p", "gs://b/bad.parquet", 1) not in load_ids
+
+    def test_load_ids_are_read_without_the_source_uri(self, state_manager):
+        """The id stands for (uri, generation), so the widest column isn't read."""
+        sql = state_manager._loaded_filtered_sql("p", None, "load_id")
+
+        assert "source_uri" not in sql
+        assert "PARTITION BY load_id" in sql
+        assert "PARTITION BY source_uri, generation" in (
+            state_manager._loaded_filtered_sql("p", None, "source_uri, generation")
+        )

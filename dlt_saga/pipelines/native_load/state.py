@@ -136,7 +136,6 @@ class NativeLoadStateManager:
             f"  generation     {t_int},",
             f"  size_bytes     {t_int},",
             f"  job_id         {t_str},",
-            f"  loaded_rows    {t_int},",
             f"  cursor_value   {t_str},",
             f"  status         {t_str}   NOT NULL,",
             f"  error_message  {t_str},",
@@ -247,10 +246,14 @@ class NativeLoadStateManager:
     ) -> str:
         """Build the loaded/in-progress query, projecting the given columns.
 
-        ``load_id`` is deterministic from (pipeline, uri, generation) and thus
-        constant within each (source_uri, generation) partition, so it can be
-        projected alongside the tuple columns without changing the windowing.
+        ``load_id`` is deterministic from (pipeline, uri, generation), so
+        within one pipeline it identifies the same rows as the
+        (source_uri, generation) pair. A projection of ``load_id`` alone is
+        therefore windowed on it, and the query never reads ``source_uri``,
+        the log's widest column.
         """
+        key = "load_id" if projection == "load_id" else "source_uri, generation"
+        columns = "load_id" if key == "load_id" else f"load_id, {key}"
         table_id = self._dest.get_full_table_id(self._schema, self._table)
         pn = self._dest.escape_string_literal(pipeline_name)
         stale_cutoff = self._dest.timestamp_n_days_ago(_STALE_HOURS // 24)
@@ -262,9 +265,9 @@ class NativeLoadStateManager:
 
         return (
             f"SELECT {projection} FROM ("
-            f"  SELECT load_id, source_uri, generation, status, started_at, "
+            f"  SELECT {columns}, status, started_at, "
             f"    ROW_NUMBER() OVER ("
-            f"      PARTITION BY source_uri, generation "
+            f"      PARTITION BY {key} "
             f"      ORDER BY COALESCE(finished_at, started_at) DESC, "
             # Tiebreak: a terminal event (success/failed, finished_at set) wins
             # over a 'started' row (finished_at NULL) when timestamps are equal,
@@ -394,7 +397,6 @@ class NativeLoadStateManager:
             "started",
             None,
             None,
-            None,
             started_at_iso,
             None,
         )
@@ -407,7 +409,6 @@ class NativeLoadStateManager:
         load_ids: list,
         job_id: str,
         size_bytes_by_load_id: dict,
-        loaded_rows_by_load_id: dict,
         started_at: str,
     ) -> None:
         """Bulk-INSERT 'success' rows with all columns populated."""
@@ -419,7 +420,6 @@ class NativeLoadStateManager:
             "success",
             job_id,
             size_bytes_by_load_id,
-            loaded_rows_by_load_id,
             started_at,
             finished,
         )
@@ -439,7 +439,6 @@ class NativeLoadStateManager:
             rows,
             load_ids,
             "failed",
-            None,
             None,
             None,
             started_at,
@@ -487,7 +486,6 @@ class NativeLoadStateManager:
         status: str,
         job_id: Optional[str],
         size_bytes_by_load_id: Optional[dict],
-        loaded_rows_by_load_id: Optional[dict],
         started_at: str,
         finished_at: Optional[str],
         error_message: Optional[str] = None,
@@ -495,13 +493,13 @@ class NativeLoadStateManager:
         table_id = self._dest.get_full_table_id(self._schema, self._table)
         col_list = (
             "load_id, pipeline_name, source_uri, generation, size_bytes, job_id, "
-            "loaded_rows, cursor_value, status, error_message, started_at, finished_at"
+            "cursor_value, status, error_message, started_at, finished_at"
         )
 
         # Pair each row with its load_id up front, then chunk the pairs — so a
         # load_id stays with its row past the first chunk. (Chunking rows while
         # zipping against the full load_ids list re-pairs every chunk against
-        # load_ids[0:CHUNK], misaligning load_id/size/loaded_rows for rows 1000+.)
+        # load_ids[0:CHUNK], misaligning load_id and size for rows 1000+.)
         paired = list(zip(rows, load_ids))
         chunks = [
             paired[i : i + _BULK_INSERT_CHUNK]
@@ -511,7 +509,6 @@ class NativeLoadStateManager:
             value_rows = []
             for (uri, cursor_value, generation), load_id in chunk:
                 size = (size_bytes_by_load_id or {}).get(load_id)
-                loaded = (loaded_rows_by_load_id or {}).get(load_id)
 
                 value_rows.append(
                     f"("
@@ -521,7 +518,6 @@ class NativeLoadStateManager:
                     f"{_int_or_null(generation)}, "
                     f"{_int_or_null(size)}, "
                     f"{_str_or_null(job_id, self._dest.escape_string_literal)}, "
-                    f"{_int_or_null(loaded)}, "
                     f"{_str_or_null(cursor_value, self._dest.escape_string_literal)}, "
                     f"'{self._dest.escape_string_literal(status)}', "
                     f"{_str_or_null(error_message, self._dest.escape_string_literal)}, "

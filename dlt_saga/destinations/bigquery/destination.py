@@ -1787,16 +1787,12 @@ class BigQueryDestination(BigQueryBaseDestination):
                 rows_loaded, job_id = self._native_load_create_target(
                     spec, ext_id, ext_cols, query_location=query_location
                 )
-                # The target was just created, so it holds only this chunk.
-                rows_by_uri = self._native_load_rowcounts(spec)
             else:
-                rows_loaded, job_id, rows_by_uri = self._native_load_insert_into_target(
+                rows_loaded, job_id = self._native_load_insert_into_target(
                     spec, ext_id, ext_cols, query_location=query_location
                 )
 
-            return NativeLoadResult(
-                rows_loaded=rows_loaded, job_id=job_id, rows_by_uri=rows_by_uri
-            )
+            return NativeLoadResult(rows_loaded=rows_loaded, job_id=job_id)
 
         finally:
             try:
@@ -1994,7 +1990,7 @@ class BigQueryDestination(BigQueryBaseDestination):
         ext_cols: list,
         query_location: Optional[str] = None,
     ) -> tuple:
-        """INSERT INTO existing target. Returns (rows_loaded, job_id, rows_by_uri).
+        """INSERT INTO existing target. Returns (rows_loaded, job_id).
 
         ``query_location`` runs the read of the external table in the Omni
         region for cross-cloud S3 loads; target column reconciliation
@@ -2024,12 +2020,10 @@ class BigQueryDestination(BigQueryBaseDestination):
         if where_sql:
             select_sql = f"{select_sql} WHERE {where_sql}"
 
-        # A transfer table is needed cross-cloud (one statement can't span the
-        # Omni and destination regions) and pays for itself when per-file counts
-        # are recorded (incremental): counting from it reads only this chunk's
-        # rows instead of scanning the target. Otherwise insert straight from
-        # the external table, reading the source once.
-        if not (query_location or spec.incremental):
+        # A transfer table is needed only cross-cloud, where one statement
+        # can't span the Omni and destination regions. Otherwise insert
+        # straight from the external table, reading the source once.
+        if not query_location:
             job_config = bigquery.QueryJobConfig()
             job_config.default_dataset = (
                 f"{self.config.project_id}.{spec.staging_dataset}"
@@ -2037,14 +2031,13 @@ class BigQueryDestination(BigQueryBaseDestination):
             job = self._run_insert(
                 f"INSERT INTO {target_id} ({col_list}) {select_sql}", job_config
             )
-            return int(job.num_dml_affected_rows or 0), job.job_id, {}
+            return int(job.num_dml_affected_rows or 0), job.job_id
 
         with self._transfer_table(spec, select_sql, query_location) as xfer_id:
             job = self._run_insert(  # destination region
                 f"INSERT INTO {target_id} ({col_list}) SELECT {col_list} FROM {xfer_id}"
             )
-            rows_by_uri = self._native_load_rowcounts(spec, transfer_id=xfer_id)
-            return int(job.num_dml_affected_rows or 0), job.job_id, rows_by_uri
+            return int(job.num_dml_affected_rows or 0), job.job_id
 
     def _run_insert(self, sql: str, job_config: Any = None) -> Any:
         """Run an INSERT and wait for it, retrying a concurrent-update abort.
@@ -2143,25 +2136,20 @@ class BigQueryDestination(BigQueryBaseDestination):
 
     @contextmanager
     def _transfer_table(
-        self, spec: "Any", select_sql: str, query_location: Optional[str] = None
+        self, spec: "Any", select_sql: str, query_location: str
     ) -> Iterator[str]:
         """Materialize ``select_sql`` into a transient native table; yield its id.
 
-        Cross-cloud (``query_location`` set) the CTAS reads S3 in the Omni
-        region and writes the destination region, so the table lives in the
-        target dataset. Same-cloud it lives in the staging dataset under the
-        ``__ext_`` prefix, which the pipeline's orphan sweep also reclaims.
-        Either way it is dropped on exit and expires on its own after
-        ``_TRANSFER_TABLE_EXPIRATION_HOURS`` should a crash skip the drop.
+        For a cross-cloud load: the CTAS reads S3 in the Omni region
+        (``query_location``) and writes the destination region, so the table
+        lives in the target dataset. It is dropped on exit and expires on its
+        own after ``_TRANSFER_TABLE_EXPIRATION_HOURS`` should a crash skip the
+        drop.
         """
         import uuid
 
-        suffix = uuid.uuid4().hex[:8]
-        if query_location:
-            dataset, name = spec.target_schema, f"{spec.target_table}__xfer_{suffix}"
-        else:
-            dataset = spec.staging_dataset
-            name = f"{spec.target_table}__ext_xfer_{suffix}"
+        dataset = spec.target_schema
+        name = f"{spec.target_table}__xfer_{uuid.uuid4().hex[:8]}"
         table_id = self.get_full_table_id(dataset, name)
 
         self.execute_sql_with_job(
@@ -2202,53 +2190,6 @@ class BigQueryDestination(BigQueryBaseDestination):
             return self.quote_identifier(raw)
 
         return self.render_filter(spec.filters, column_resolver=resolve)
-
-    def _native_load_rowcounts(
-        self, spec: "Any", transfer_id: Optional[str] = None
-    ) -> dict:
-        """Per-file row counts for the load state, keyed by source URI.
-
-        Only incremental runs record them, so other runs skip the query. Read
-        from the chunk's transfer table when there is one (it holds only this
-        chunk's rows), else from the target filtered to this run's ingest
-        timestamp.
-        """
-        from dlt_saga.pipelines.native_load.pipeline import (
-            NativeLoadPipeline as _NLP,
-        )
-
-        if not getattr(spec, "incremental", False):
-            return {}
-
-        file_col = _NLP._FILE_NAME_COLUMN
-        at_col = _NLP._INGESTED_AT_COLUMN
-
-        has_file_col = any(c.name == file_col for c in spec.derived_columns)
-        if not has_file_col:
-            return {}
-
-        if transfer_id:
-            source, where = transfer_id, ""
-        else:
-            at_expr = next(
-                (c.sql_expr for c in spec.derived_columns if c.name == at_col), None
-            )
-            if not at_expr:
-                return {}
-            source = self.get_full_table_id(spec.target_schema, spec.target_table)
-            where = f"WHERE {self.quote_identifier(at_col)} = {at_expr} "
-
-        sql = (
-            f"SELECT {self.quote_identifier(file_col)} AS uri, COUNT(*) AS cnt "
-            f"FROM {source} {where}"
-            f"GROUP BY {self.quote_identifier(file_col)}"
-        )
-        try:
-            rows = self.execute_sql(sql)
-            return {r.uri: int(r.cnt) for r in rows}
-        except Exception as exc:
-            logger.warning("Could not derive per-file row counts: %s", exc)
-            return {}
 
     # Iceberg-specific methods
 

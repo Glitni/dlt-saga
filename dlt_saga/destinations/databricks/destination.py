@@ -925,10 +925,7 @@ class DatabricksDestination(Destination):
         sql = self._build_copy_into(spec, target_id)
         rows, job_id = self.execute_sql_with_job(sql, spec.target_schema)
         affected = self._extract_copy_into_affected_rows(rows)
-        rows_by_uri = self._native_load_rowcounts(spec, target_id)
-        return NativeLoadResult(
-            rows_loaded=affected, job_id=job_id, rows_by_uri=rows_by_uri
-        )
+        return NativeLoadResult(rows_loaded=affected, job_id=job_id)
 
     def drop_table_external(self, dataset: str, table: str) -> None:
         """DROP TABLE PURGE for external tables — removes catalog entry AND files at LOCATION."""
@@ -1119,47 +1116,6 @@ class DatabricksDestination(Destination):
             except Exception as exc2:
                 logger.debug("Could not read num_inserted_rows by index: %s", exc2)
                 return 0
-
-    def _native_load_rowcounts(self, spec: "Any", target_id: str) -> dict:
-        """Query per-file row counts from the target after COPY INTO.
-
-        Only incremental runs record them, so other runs skip the query. The
-        filter on this run's ingest timestamp lets Delta skip, by its min/max
-        statistics, every data file written before this run; files from this
-        run's earlier chunks are still read.
-        """
-        from dlt_saga.pipelines.native_load.pipeline import (
-            NativeLoadPipeline as _NLP,
-        )
-
-        if not getattr(spec, "incremental", False):
-            return {}
-
-        file_col = _NLP._FILE_NAME_COLUMN
-        at_col = _NLP._INGESTED_AT_COLUMN
-
-        has_file_col = any(c.name == file_col for c in spec.derived_columns)
-        if not has_file_col:
-            return {}
-
-        at_expr = next(
-            (c.sql_expr for c in spec.derived_columns if c.name == at_col), None
-        )
-        if not at_expr:
-            return {}
-
-        sql = (
-            f"SELECT {self.quote_identifier(file_col)} AS uri, COUNT(*) AS cnt "
-            f"FROM {target_id} "
-            f"WHERE {self.quote_identifier(at_col)} = {at_expr} "
-            f"GROUP BY {self.quote_identifier(file_col)}"
-        )
-        try:
-            rows = self.execute_sql(sql, spec.target_schema)
-            return {r.uri: int(r.cnt) for r in rows}
-        except Exception as exc:
-            logger.warning("Could not derive per-file row counts: %s", exc)
-            return {}
 
     def json_type_name(self) -> str:
         return "STRING"
