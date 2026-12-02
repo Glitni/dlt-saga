@@ -9,6 +9,7 @@ import json
 import logging
 import uuid
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 from dlt_saga.pipeline_config import PipelineConfig
@@ -19,13 +20,15 @@ logger = logging.getLogger(__name__)
 
 # Cluster columns for the execution-plan (plans) table — single source of truth
 # shared by the create-time DDL (``ensure_tables``) and ``saga maintenance``'s
-# clustering reconcile. Reads filter on (execution_id, task_index), never the
+# clustering reconcile. A worker's reads filter on (execution_id, task_index);
+# the reads spanning executions (notify, report, state:failed) bound the
 # log_timestamp partition.
 PLANS_CLUSTER_COLUMNS = ["execution_id", "task_index"]
 
 # Compaction metadata for ``saga maintenance`` — single source of truth shared
-# with the log compactor (``dlt_saga/maintenance.py``). Every read goes through
-# the latest-per-key view (``_ensure_view_exists``), so a superseded non-terminal
+# with the log compactor (``dlt_saga/maintenance.py``). Every read takes the
+# latest row per key (the view of ``_ensure_view_exists``, or the same
+# deduplication inline), so a superseded non-terminal
 # row (``pending``/``running`` with a later row for the same key) is never
 # observed and collapses losslessly to the newest row. ``{a}`` in the order
 # expression is the row alias, filled in by the compactor.
@@ -48,6 +51,18 @@ PLANS_STALE_REASONS = {
     "running": "no terminal status recorded within {hours}h; worker presumed crashed",
     "pending": "never started; no worker picked it up within {hours}h",
 }
+
+
+@dataclass
+class _TaskRow:
+    """One pipeline's plan row as a worker holds it between status writes."""
+
+    pipeline_type: str
+    pipeline_identifier: str
+    table_name: str
+    config_json: Any
+    started_at: Optional[Any] = None
+    completed_at: Optional[Any] = None
 
 
 def encode_stored_config(config: Dict[str, Any]) -> str:
@@ -161,6 +176,9 @@ class ExecutionPlanManager:
         self.executions_table_id = destination.get_full_table_id(
             schema, get_executions_table_name()
         )
+        # The plan rows of the tasks this process was assigned, by
+        # (execution_id, task_index).
+        self._task_rows: Dict[Tuple[str, int], List[_TaskRow]] = {}
 
     def _t(self, logical_type: str) -> str:
         """Shorthand for destination type name."""
@@ -663,24 +681,14 @@ class ExecutionPlanManager:
         Returns:
             List of PipelineConfig objects assigned to this task (empty if none found)
         """
-        safe_eid = self.destination.escape_string_literal(execution_id)
-        query = f"""
-            SELECT
-                pipeline_type,
-                pipeline_identifier,
-                table_name,
-                config_json
-            FROM {self.plans_view_id}
-            WHERE execution_id = '{safe_eid}'
-              AND task_index = {int(task_index)}
-            ORDER BY table_name
-        """
-
         try:
-            results = self.destination.execute_sql(query, self.schema)
+            rows = self._read_task_rows(execution_id, task_index)
+            # Kept for the status writes that follow, so they don't read the
+            # same rows back (see _log_status_rows).
+            self._task_rows[(execution_id, int(task_index))] = rows
 
             pipeline_configs = []
-            for row in results:
+            for row in sorted(rows, key=lambda r: r.table_name or ""):
                 config_dict = decode_stored_config(row.config_json)
 
                 pipeline_group = row.pipeline_type
@@ -713,6 +721,44 @@ class ExecutionPlanManager:
         except Exception as e:
             logger.error(f"Failed to get task assignment: {e}")
             raise
+
+    def _read_task_rows(self, execution_id: str, task_index: int) -> List["_TaskRow"]:
+        """The latest plan row of each pipeline in a task.
+
+        Read from the plans table with the task filter inside the
+        deduplication, not through the latest-per-key view: the table is
+        clustered on (execution_id, task_index), and a filter applied outside
+        the view's window is not certain to reach the scan.
+        """
+        safe_eid = self.destination.escape_string_literal(execution_id)
+        query = f"""
+            SELECT
+                pipeline_type,
+                pipeline_identifier,
+                table_name,
+                config_json,
+                started_at,
+                completed_at
+            FROM {self.plans_table_id}
+            WHERE execution_id = '{safe_eid}'
+              AND task_index = {int(task_index)}
+            QUALIFY ROW_NUMBER() OVER (
+                PARTITION BY pipeline_identifier
+                ORDER BY log_timestamp DESC
+            ) = 1
+            ORDER BY pipeline_identifier
+        """
+        return [
+            _TaskRow(
+                pipeline_type=row.pipeline_type,
+                pipeline_identifier=row.pipeline_identifier,
+                table_name=row.table_name,
+                config_json=row.config_json,
+                started_at=row.started_at,
+                completed_at=row.completed_at,
+            )
+            for row in self.destination.execute_sql(query, self.schema)
+        ]
 
     def update_task_status(
         self,
@@ -776,26 +822,13 @@ class ExecutionPlanManager:
                 or None to leave that pipeline's status unchanged.
         """
         d = self.destination
-        safe_eid = self.destination.escape_string_literal(execution_id)
-
-        # Get current task data from view
-        select_query = f"""
-            SELECT
-                pipeline_type,
-                pipeline_identifier,
-                table_name,
-                config_json,
-                started_at,
-                completed_at
-            FROM {self.plans_view_id}
-            WHERE execution_id = '{safe_eid}'
-              AND task_index = {int(task_index)}
-            ORDER BY pipeline_identifier
-        """
 
         try:
-            result = d.execute_sql(select_query, self.schema)
-            rows = list(result)
+            # A worker already holds its task's rows from get_task_assignment;
+            # any other caller reads them.
+            rows = self._task_rows.get((execution_id, int(task_index)))
+            if rows is None:
+                rows = self._read_task_rows(execution_id, task_index)
 
             if not rows:
                 logger.warning(
@@ -853,22 +886,14 @@ class ExecutionPlanManager:
         """The ``VALUES`` tuple appending ``status`` for one plan row."""
         d = self.destination
         now = d.current_timestamp_expression()
-        started_at = current_data.started_at
-        completed_at = current_data.completed_at
-
-        if status == "running" and not started_at:
-            started_at_sql = now
-        elif started_at:
-            started_at_sql = self._format_sql_value(started_at)
-        else:
-            started_at_sql = "NULL"
-
+        # Stamped here and kept on the row, so a later status of the same
+        # pipeline carries them without reading the previous row back.
+        if status == "running" and not current_data.started_at:
+            current_data.started_at = datetime.now(timezone.utc)
         if status in ("completed", "failed"):
-            completed_at_sql = now
-        elif completed_at:
-            completed_at_sql = self._format_sql_value(completed_at)
-        else:
-            completed_at_sql = "NULL"
+            current_data.completed_at = datetime.now(timezone.utc)
+        started_at_sql = self._format_sql_value(current_data.started_at)
+        completed_at_sql = self._format_sql_value(current_data.completed_at)
 
         # Re-encoded rather than passed through: the cell reads back as the
         # config's JSON text, which parsed as-is would be stored as an object.

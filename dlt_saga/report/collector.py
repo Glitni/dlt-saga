@@ -316,10 +316,12 @@ def _query_orchestration_runs(
     from dlt_saga.project_config import get_execution_plans_table_name
 
     table_id = destination.get_full_table_id(schema, get_execution_plans_table_name())
-    # SELECT * (not an explicit column list) so the query still works against
-    # tables predating the is_orchestrated column; absent → read as orchestrated.
+    # Not an explicit column list, so the query still works against tables
+    # predating the is_orchestrated column; absent → read as orchestrated. The
+    # stored config is left out: it is the table's one wide column and no run
+    # record is built from it.
     sql = f"""
-        SELECT *
+        SELECT {destination.select_all_except(["config_json"])}
         FROM {table_id}
         WHERE log_timestamp >= {destination.timestamp_n_days_ago(days)}
         QUALIFY ROW_NUMBER() OVER (

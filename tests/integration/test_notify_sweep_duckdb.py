@@ -227,9 +227,11 @@ class TestSweepOverRealState:
         _fix_the_source(project)
         assert _ingest().exit_code == 0
 
-        # The recovered run had no failures of its own, so there is nothing to
-        # say — the failure was already reported in the previous sweep.
-        assert "Nothing to report" in _notify(caplog)
+        # The recovered run had no failures of its own; it is reported because
+        # the previous sweep claimed the pipeline as failing.
+        with _slack() as sent:
+            assert "Reporting 0 failing and 1 recovered" in _notify(caplog)
+        assert len(sent) == 1
 
 
 def _sweeps(project):
