@@ -8,7 +8,12 @@ import uuid
 from datetime import datetime
 from typing import TYPE_CHECKING, Any, Dict, List, Optional, Tuple
 
-from dlt_saga.destinations.base import _PLAIN_JSON_KEY, Destination, TableLayout
+from dlt_saga.destinations.base import (
+    _PLAIN_JSON_KEY,
+    LOAD_INFO_CLUSTER_COLUMNS,
+    Destination,
+    TableLayout,
+)
 from dlt_saga.destinations.databricks.config import DatabricksDestinationConfig
 from dlt_saga.utility.sql import looks_like_missing_table
 
@@ -432,6 +437,7 @@ class DatabricksDestination(Destination):
                 _dlt_load_id STRING NOT NULL,
                 _dlt_id STRING NOT NULL
             )
+            {self.cluster_ddl(LOAD_INFO_CLUSTER_COLUMNS)}
             """,
             schema_name,
         )

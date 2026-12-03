@@ -118,6 +118,32 @@ class TestStoredConfigRoundTrip:
         assert [run.execution_id for run in runs] == [execution_id]
         assert 'EXCLUDE ("config_json")' in statements[-1]
 
+    def test_plan_is_written_without_bootstrapping_existing_tables(
+        self, duckdb_destination
+    ):
+        manager = ExecutionPlanManager(duckdb_destination, ORCHESTRATION_SCHEMA)
+        first = manager.create_execution_plan([_config()])
+
+        statements = []
+        execute = duckdb_destination.execute_sql
+
+        def recording(sql, *args, **kwargs):
+            statements.append(sql)
+            return execute(sql, *args, **kwargs)
+
+        duckdb_destination.execute_sql = recording
+        try:
+            second = manager.create_execution_plan([_config()])
+        finally:
+            duckdb_destination.execute_sql = execute
+
+        # The first plan found no tables and created them; the second is its
+        # two inserts and nothing else.
+        assert len(manager.get_task_assignment(first, 0)) == 1
+        assert len(manager.get_task_assignment(second, 0)) == 1
+        assert len(statements) == 2
+        assert all("INSERT INTO" in sql for sql in statements)
+
     def test_notify_reads_the_stored_cell(self, duckdb_destination):
         manager = ExecutionPlanManager(duckdb_destination, ORCHESTRATION_SCHEMA)
         manager.ensure_table_exists()

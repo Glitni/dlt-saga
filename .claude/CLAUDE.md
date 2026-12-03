@@ -55,7 +55,7 @@ dlt-saga is a config-driven data ingestion and historization framework built on 
   rather than falling through to the name/glob match, where a typo was indistinguishable from a
   valid selector matching nothing (a scheduled run would do nothing and report success). Values
   behind `tag:`/`group:` stay open-ended and still just warn when they match nothing
-- An empty selection is a successful no-op on every running command (`ingest`/`historize`/`run`,
+- `saga plan` and `record_local_run` write first and run `ensure_table_exists()` only when a write fails (`ExecutionPlanManager._write_creating_tables_on_failure`): the bootstrap is five jobs and nothing it does is missing in the steady state. An empty selection is a successful no-op on every running command (`ingest`/`historize`/`run`,
   local and `--orchestrate`, `plan`): info log, exit 0, since `state:` selectors are empty on most
   runs. `saga plan` still persists the execution row (`task_count` 0, no plan rows), so an id an
   orchestrator generated resolves to an empty plan rather than to nothing; orchestrators skip the
@@ -511,7 +511,7 @@ historize:
 
 ## Performance Considerations
 - Use parallel execution where safe (independent pipelines)
-- Implement incremental loading where applicable (track state in `_saga_load_info`)
+- Implement incremental loading where applicable (track state in `_saga_load_info`, clustered on `LOAD_INFO_CLUSTER_COLUMNS` where the destination creates it and registered in `utility/internal_tables.py` so `saga maintenance` clusters existing ones: change-detecting pipelines read one pipeline's latest load from it on every run)
 - Proactively prevent race conditions (e.g., dataset creation in BigQuery)
 - Use connection pooling for databases
 - Profile and log timing for major phases (init, extract, load, finalize)

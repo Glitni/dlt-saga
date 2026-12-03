@@ -8,7 +8,7 @@ from contextlib import contextmanager
 from datetime import datetime
 from typing import TYPE_CHECKING, Any, Callable, Dict, Iterator, List, Optional, Tuple
 
-from dlt_saga.destinations.base import TableLayout
+from dlt_saga.destinations.base import LOAD_INFO_CLUSTER_COLUMNS, TableLayout
 from dlt_saga.destinations.bigquery.base import BigQueryBaseDestination
 from dlt_saga.destinations.bigquery.config import BigQueryDestinationConfig
 from dlt_saga.utility.gcp.dataset_labels import dataset_labels
@@ -477,6 +477,7 @@ class BigQueryDestination(BigQueryBaseDestination):
                     _dlt_load_id STRING NOT NULL,
                     _dlt_id STRING NOT NULL
                 )
+                {self.cluster_ddl(LOAD_INFO_CLUSTER_COLUMNS)}
             """
             client.query(ddl).result()
 

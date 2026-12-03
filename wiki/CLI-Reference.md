@@ -393,9 +393,9 @@ saga doctor [OPTIONS]
 
 ## saga maintenance
 
-Reconcile and compact saga's internal bookkeeping tables (the native_load log, historize log, and execution-plan log). Runs three passes across the project's schemas, all by default:
+Reconcile and compact saga's internal bookkeeping tables (the native_load log, historize log, load-info table and execution-plan log). Runs three passes across the project's schemas, all by default:
 
-- **Clustering reconcile** — internal log tables created by older versions of saga were never clustered, so reads over a large log scan more than they need to. This applies the current clustering to those tables. It only updates table metadata (no data is rewritten); the warehouse reclusters in the background, so it is safe on live tables. DuckDB has nothing to reconcile.
+- **Clustering reconcile** — internal tables created by older versions of saga were never clustered, so reads over a large one scan more than they need to. That includes the load-info table, which change-detecting pipelines read on every run. This applies the current clustering to those tables. It only updates table metadata (no data is rewritten); the warehouse reclusters in the background, so it is safe on live tables. DuckDB has nothing to reconcile.
 - **Log compaction** — the status logs (native_load, execution-plan) accumulate superseded rows. This collapses each log to the latest row per key, deleting only strictly-superseded *earlier* rows plus dangling stale `started` rows (native_load orphans). It is lossless: every read of these logs already collapses to the latest row per key, so no observable state changes. The historize log is not compacted (it only ever writes terminal rows).
 - **Stale-task reconcile** — a crashed or never-scheduled orchestration task leaves a dangling `running`/`pending` row in the execution-plan log forever. This relabels ones older than the stale cutoff to a terminal `abandoned` status (`failed` stays reserved for genuine worker-reported failures). It's an in-place status update, not a delete.
 

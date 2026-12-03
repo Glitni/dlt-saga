@@ -99,6 +99,12 @@ class NativeLoadSpec:
     source_uri_root: Optional[str] = None
 
 
+# Cluster columns for the load-info table, shared by the create-time DDL of the
+# destinations that create it themselves and by ``saga maintenance``'s
+# clustering reconcile. Its reads ask for one pipeline's latest load.
+LOAD_INFO_CLUSTER_COLUMNS = ["pipeline_name", "table_name"]
+
+
 @dataclass
 class NativeLoadResult:
     """Result returned from destination.native_load_chunk."""
