@@ -33,13 +33,17 @@ def _plans_spec(schema="dlt_orch"):
 
 
 class _FakeDest:
-    """Records DELETEs and answers COUNT queries from a preset queue."""
+    """Records statements; COUNT queries and DML answer from one preset queue."""
 
     def __init__(self, counts=None, exists=True):
         self._counts = list(counts or [])
         self._exists = exists
+        self.count_queries: list[str] = []
         self.deletes: list[str] = []
         self.updates: list[str] = []
+
+    def _next_count(self):
+        return self._counts.pop(0) if self._counts else 0
 
     def table_exists(self, schema, table):
         return self._exists
@@ -54,17 +58,18 @@ class _FakeDest:
         return f"now() - INTERVAL '{days}' DAY"
 
     def execute_sql(self, sql, schema=None):
+        if sql.strip().upper().startswith("SELECT COUNT"):
+            self.count_queries.append(sql)
+            return [(self._next_count(),)]
+        return []
+
+    def execute_dml(self, sql, schema=None):
         head = sql.strip().upper()
-        if head.startswith("SELECT COUNT"):
-            n = self._counts.pop(0) if self._counts else 0
-            return [(n,)]
         if head.startswith("DELETE"):
             self.deletes.append(sql)
-            return []
-        if head.startswith("UPDATE"):
+        elif head.startswith("UPDATE"):
             self.updates.append(sql)
-            return []
-        return []
+        return self._next_count()
 
 
 @pytest.mark.unit
@@ -185,12 +190,13 @@ class TestCompactLog:
         dest = _FakeDest(exists=False)
         assert compact_log(dest, spec, dry_run=False) is None
 
-    def test_counts_and_deletes_collapse_and_orphan(self):
+    def test_deletes_report_their_own_counts(self):
         spec = _native_spec()
-        dest = _FakeDest(counts=[3, 2])  # collapse count, orphan count
+        dest = _FakeDest(counts=[3, 2])  # collapse, orphan affected rows
         result = compact_log(dest, spec, dry_run=False)
         assert result == {"collapsed": 3, "orphaned": 2}
         assert len(dest.deletes) == 2  # collapse + orphan DELETEs issued
+        assert dest.count_queries == []
 
     def test_dry_run_counts_without_deleting(self):
         spec = _native_spec()
@@ -198,13 +204,7 @@ class TestCompactLog:
         result = compact_log(dest, spec, dry_run=True)
         assert result == {"collapsed": 3, "orphaned": 2}
         assert dest.deletes == []
-
-    def test_zero_matches_issues_no_delete(self):
-        spec = _native_spec()
-        dest = _FakeDest(counts=[0, 0])
-        result = compact_log(dest, spec, dry_run=False)
-        assert result == {"collapsed": 0, "orphaned": 0}
-        assert dest.deletes == []
+        assert len(dest.count_queries) == 2
 
     def test_plans_log_has_no_orphan_pass(self):
         spec = _plans_spec()
@@ -275,23 +275,19 @@ class TestReconcileStaleTasks:
         assert reconcile_stale_tasks(dest, spec, dry_run=False) == 0
         assert dest.updates == []
 
-    def test_counts_and_updates(self):
+    def test_update_reports_its_own_count(self):
         spec = _plans_spec()
         dest = _FakeDest(counts=[7])
         assert reconcile_stale_tasks(dest, spec, dry_run=False) == 7
         assert len(dest.updates) == 1
+        assert dest.count_queries == []
 
     def test_dry_run_counts_without_updating(self):
         spec = _plans_spec()
         dest = _FakeDest(counts=[7])
         assert reconcile_stale_tasks(dest, spec, dry_run=True) == 7
         assert dest.updates == []
-
-    def test_zero_matches_issues_no_update(self):
-        spec = _plans_spec()
-        dest = _FakeDest(counts=[0])
-        assert reconcile_stale_tasks(dest, spec, dry_run=False) == 0
-        assert dest.updates == []
+        assert len(dest.count_queries) == 1
 
 
 @pytest.mark.unit
