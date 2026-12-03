@@ -28,10 +28,19 @@ class TestLogFormatOption:
         for name, command in group.commands.items():
             assert _param(command, "--log-format") is None, name
 
-    def test_choices_are_text_and_json_and_default_keeps_startup_choice(self):
-        param = _param(get_command(app), "--log-format")
-        assert set(param.type.choices) == {"text", "json"}
-        assert param.default is None
+    @pytest.mark.parametrize("value", ["text", "json"])
+    def test_accepts_text_and_json(self, monkeypatch, value):
+        monkeypatch.setattr(cli_logging, "_console_format", "text")
+        monkeypatch.setattr(cli_logging, "_console_handler", None)
+        result = CliRunner().invoke(app, ["--log-format", value])
+        assert result.exit_code == 0, result.output
+
+    def test_rejects_other_values(self):
+        result = CliRunner().invoke(app, ["--log-format", "xml"])
+        assert result.exit_code == 2
+
+    def test_default_keeps_startup_choice(self):
+        assert _param(get_command(app), "--log-format").default is None
 
     def test_sets_console_format_before_the_command_runs(self, monkeypatch):
         monkeypatch.setattr(cli_logging, "_console_format", "text")
