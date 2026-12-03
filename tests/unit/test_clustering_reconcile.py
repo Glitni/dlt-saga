@@ -52,6 +52,11 @@ class TestResolveInternalLogTables:
         assert by_label["native_load log"] == NATIVE
         assert by_label["historize log"] == HIST
 
+    def test_load_info_is_clustered_on_what_its_reads_filter_by(self):
+        tables = resolve_internal_log_tables(["dlt_a"], None)
+        by_label = {t.label: t.cluster_columns for t in tables}
+        assert by_label["load info"] == ["pipeline_name", "table_name"]
+
 
 @pytest.mark.unit
 class TestClusteringState:

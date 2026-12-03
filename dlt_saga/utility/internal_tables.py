@@ -90,14 +90,16 @@ def resolve_internal_log_tables(
 ) -> List[InternalLogTable]:
     """Enumerate the internal log tables to check across a project's schemas.
 
-    The native_load and historize logs live in each pipeline's own schema, so
-    they are enumerated once per distinct pipeline schema. The execution-plan
+    The native_load and historize logs and the load-info table live in each
+    pipeline's own schema, so they are enumerated once per distinct pipeline
+    schema. The execution-plan
     log lives in the orchestration schema (which may coincide with a pipeline
     schema in dev; distinct table names mean no conflict).
 
     Absent tables are not filtered here — the caller reads live clustering and
     skips tables that do not exist.
     """
+    from dlt_saga.destinations.base import LOAD_INFO_CLUSTER_COLUMNS
     from dlt_saga.historize.state import LOG_CLUSTER_COLUMNS as HISTORIZE_COLS
     from dlt_saga.pipelines.native_load.state import (
         LOG_CLUSTER_COLUMNS as NATIVE_LOAD_COLS,
@@ -105,6 +107,7 @@ def resolve_internal_log_tables(
     from dlt_saga.project_config import (
         get_execution_plans_table_name,
         get_historize_log_table_name,
+        get_load_info_table_name,
         get_native_load_log_table_name,
     )
     from dlt_saga.utility.orchestration.execution_plan import PLANS_CLUSTER_COLUMNS
@@ -125,6 +128,14 @@ def resolve_internal_log_tables(
                 get_historize_log_table_name(),
                 list(HISTORIZE_COLS),
                 "historize log",
+            )
+        )
+        tables.append(
+            InternalLogTable(
+                schema,
+                get_load_info_table_name(),
+                list(LOAD_INFO_CLUSTER_COLUMNS),
+                "load info",
             )
         )
 

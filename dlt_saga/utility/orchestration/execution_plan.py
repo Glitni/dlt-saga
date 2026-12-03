@@ -431,8 +431,6 @@ class ExecutionPlanManager:
             f"Creating execution plan {execution_id} for {len(pipeline_configs)} pipelines"
         )
 
-        self.ensure_table_exists()
-
         # Bake runtime overrides from metadata into each pipeline's stored
         # config_json so workers pick them up on the other side of the
         # orchestrator → Cloud Run hop. Workers don't see the orchestrator's
@@ -511,16 +509,16 @@ class ExecutionPlanManager:
 
         # An empty selection is still a plan: only its execution row is written,
         # so the id resolves to task_count 0 rather than to nothing.
+        statements = []
         if value_clauses:
-            insert_sql = f"""
+            statements.append(f"""
                 INSERT INTO {self.plans_table_id}
                 (log_timestamp, execution_id, task_index, pipeline_type,
                  pipeline_identifier, table_name, config_json, status,
                  started_at, completed_at, error_message, is_orchestrated)
                 VALUES
                 {",".join(value_clauses)}
-            """
-            d.execute_sql(insert_sql, self.schema)
+            """)
 
         # Insert execution-level metadata (meta was already initialized above)
         meta_sql = f"""
@@ -543,7 +541,8 @@ class ExecutionPlanManager:
                 TRUE
             )
         """
-        d.execute_sql(meta_sql, self.schema)
+        statements.append(meta_sql)
+        self._write_creating_tables_on_failure(statements)
 
         logger.info(
             f"Created execution plan {colorize(execution_id, YELLOW)} "
@@ -635,37 +634,45 @@ class ExecutionPlanManager:
             )
         """
 
-        def _insert() -> None:
-            d.execute_sql(plans_sql, self.schema)
-            d.execute_sql(meta_sql, self.schema)
-
-        # Optimistic: skip the per-run ensure_table_exists() overhead (CREATE
-        # IF NOT EXISTS + column checks + view replace = several BigQuery jobs).
-        # Only fall back to creating/migrating the tables if the inserts fail
-        # because they don't exist yet — the common steady-state cost is just
-        # the two inserts.
         try:
-            _insert()
-            logger.debug(
-                f"Recorded local run {execution_id} with {len(results)} pipeline(s)"
-            )
-            return execution_id
-        except Exception:
-            try:
-                self.ensure_table_exists()
-                _insert()
-                logger.debug(
-                    f"Recorded local run {execution_id} with {len(results)} "
-                    "pipeline(s) (after table init)"
-                )
-                return execution_id
-            except Exception as e:
-                # Second failure: ensure_table_exists() has already ruled out the
-                # "table doesn't exist yet" explanation, so this is a genuine
-                # problem worth surfacing (e.g. a SQL dialect mismatch) even though
-                # the path stays best-effort and never breaks the run it reports on.
-                logger.warning(f"Could not record local run {execution_id}: {e}")
-                return None
+            self._write_creating_tables_on_failure([plans_sql, meta_sql])
+        except Exception as e:
+            # The tables were created or migrated before the failing attempt,
+            # so "they don't exist yet" is ruled out and this is a genuine
+            # problem worth surfacing (e.g. a SQL dialect mismatch), even though
+            # the path stays best-effort and never breaks the run it reports on.
+            logger.warning(f"Could not record local run {execution_id}: {e}")
+            return None
+        logger.debug(
+            f"Recorded local run {execution_id} with {len(results)} pipeline(s)"
+        )
+        return execution_id
+
+    def _write_creating_tables_on_failure(self, statements: Sequence[str]) -> None:
+        """Run the writes of one plan or run record, bootstrapping only if needed.
+
+        ``ensure_table_exists()`` is two CREATE IF NOT EXISTS, the column
+        checks and a view replace, each a job of its own, and nothing it does
+        is missing in the steady state. So the writes run first, and the
+        tables are created or migrated only when one fails, after which the
+        failed statement and those after it run again. A statement that
+        already succeeded is not repeated.
+
+        Raises:
+            Exception: the bootstrap failed, or a statement failed again after it.
+        """
+        d = self.destination
+        done = 0
+        try:
+            for sql in statements:
+                d.execute_sql(sql, self.schema)
+                done += 1
+            return
+        except Exception as write_error:
+            logger.debug("Plan write failed (%s); initialising the tables", write_error)
+        self.ensure_table_exists()
+        for sql in statements[done:]:
+            d.execute_sql(sql, self.schema)
 
     def get_task_assignment(
         self, execution_id: str, task_index: int
