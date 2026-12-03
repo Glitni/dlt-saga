@@ -167,7 +167,7 @@ class NativeLoadStateManager:
         # when the view is later read.
         table_id = self._dest.get_full_table_id(self._schema, self._table)
         view_sql = (
-            f"SELECT * EXCEPT(rn) FROM ("
+            f"SELECT {self._dest.select_all_except(['rn'])} FROM ("
             f"  SELECT *, ROW_NUMBER() OVER ("
             f"    PARTITION BY pipeline_name, source_uri "
             f"    ORDER BY COALESCE(finished_at, started_at) DESC"
