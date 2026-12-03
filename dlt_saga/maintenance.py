@@ -311,14 +311,7 @@ def compact_log(
 
 
 def _count_where(destination: Any, schema: str, table_id: str, where: str) -> int:
-    """Count rows matching ``where`` (aliased ``R``, read-only).
-
-    Counting first — rather than reading a mutation's affected-row count, which is
-    destination-specific — keeps reporting portable and identical between dry-run
-    and apply. Best-effort: on the maintenance command's single-threaded run there
-    is no concurrent writer to race, and a stray concurrent write would only skew
-    the reported number, never the correctness of the predicate-scoped statement.
-    """
+    """Count rows matching ``where`` (aliased ``R``, read-only), for a dry run."""
     count_sql = f"SELECT COUNT(*) AS n FROM {table_id} AS R WHERE {where}"
     return _scalar(list(destination.execute_sql(count_sql, schema)))
 
@@ -326,11 +319,14 @@ def _count_where(destination: Any, schema: str, table_id: str, where: str) -> in
 def _apply_or_count(
     destination: Any, schema: str, table_id: str, where: str, dry_run: bool
 ) -> int:
-    """Count rows matching ``where``; DELETE them unless ``dry_run``."""
-    n = _count_where(destination, schema, table_id, where)
-    if n and not dry_run:
-        destination.execute_sql(f"DELETE FROM {table_id} AS R WHERE {where}", schema)
-    return n
+    """DELETE rows matching ``where`` and return how many; only count them if ``dry_run``.
+
+    The real run takes its number from the DELETE rather than counting first, which
+    would read the table a second time.
+    """
+    if dry_run:
+        return _count_where(destination, schema, table_id, where)
+    return destination.execute_dml(f"DELETE FROM {table_id} AS R WHERE {where}", schema)
 
 
 def _scalar(rows: Any) -> int:
@@ -444,10 +440,11 @@ def reconcile_stale_tasks(destination: Any, log: CompactableLog, dry_run: bool) 
 
     table_id = destination.get_full_table_id(log.schema, log.table)
     where = _stale_task_where(destination, log, table_id)
-    n = _count_where(destination, log.schema, table_id, where)
-    if n and not dry_run:
+    if dry_run:
+        n = _count_where(destination, log.schema, table_id, where)
+    else:
         set_clause = _abandon_set_clause(destination, log)
-        destination.execute_sql(
+        n = destination.execute_dml(
             f"UPDATE {table_id} AS R SET {set_clause} WHERE {where}", log.schema
         )
     if n:
