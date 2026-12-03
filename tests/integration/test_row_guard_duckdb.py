@@ -15,7 +15,7 @@ import dlt
 import duckdb
 import pytest
 
-from dlt_saga.pipelines.base_pipeline import BasePipeline
+from dlt_saga.pipelines.base_pipeline import BasePipeline, local_pipelines_dir
 from dlt_saga.testing import run_pipeline_test
 
 _SCHEMA = "guard_test"
@@ -320,10 +320,12 @@ class TestRejectedPackageIsNotLoadedLater:
         )
         assert not rejected.success
 
+        # The working directory saga gives the pipeline, not dlt's default.
         pipeline = dlt.pipeline(
             pipeline_name=f"guard__{_TABLE}",
             destination=dlt.destinations.duckdb(db_path),
             dataset_name=_SCHEMA,
+            pipelines_dir=local_pipelines_dir("duckdb", "local", _SCHEMA),
         )
         assert pipeline.list_normalized_load_packages() == []
         assert pipeline.list_extracted_load_packages() == []
