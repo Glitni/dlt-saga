@@ -80,6 +80,20 @@ class TestFailedFileShadowing:
 
 
 @pytest.mark.integration
+class TestLatestView:
+    def test_view_holds_the_latest_event_per_file(self, state_manager):
+        rows = [("gs://b/f1.parquet", "20240101", 1)]
+        load_ids, started = state_manager.record_loads_started_bulk("p", rows)
+        state_manager.record_loads_success_bulk("p", rows, load_ids, "job", {}, started)
+
+        view_id = state_manager._dest.get_full_table_id(_DS, state_manager._view)
+        events = state_manager._dest.execute_sql(f"SELECT * FROM {view_id}")
+
+        assert [e.status for e in events] == ["success"]
+        assert not hasattr(events[0], "rn")
+
+
+@pytest.mark.integration
 class TestGetLoadedLoadIds:
     def test_load_ids_agree_with_uri_generations(self, state_manager):
         # get_loaded_load_ids must apply the same latest-event-wins filter as
