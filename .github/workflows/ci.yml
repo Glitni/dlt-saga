@@ -87,7 +87,7 @@ jobs:
 
       - name: Pin minimum dlt version
         if: matrix.dlt-version == 'min'
-        run: uv pip install --force-reinstall "dlt[duckdb,filesystem,parquet,sftp]==1.30.0"
+        run: uv pip install --force-reinstall "dlt[duckdb,filesystem,parquet,sftp]==1.33.0"
 
       - name: Run unit tests
         run: uv run pytest -m unit --tb=short $COV

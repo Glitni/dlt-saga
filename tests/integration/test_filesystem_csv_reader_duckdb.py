@@ -1,4 +1,4 @@
-"""Filesystem CSV ingest into real DuckDB through saga's DuckDB CSV reader.
+"""Filesystem CSV ingest into real DuckDB through the DuckDB CSV reader.
 
 The unit tests cover the reader's output. This runs the whole pipeline — saga's
 ``_dlt_ingested_at`` injection, column defaults, dlt normalize and load — over
