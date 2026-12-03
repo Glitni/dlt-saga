@@ -1,3 +1,30 @@
+## 0.54.0 — 2026-12-03
+
+### Breaking Changes
+- Read each native_load chunk once by dropping the per-file row count (#711)
+
+
+### Added
+- Bound the insert_only dedup window by hours and on a named column (#703)
+- Give historize-only configs a schema (#698)
+- Generate a config reference with saga ai-setup (#696)
+- Load long date windows in batches with load_batch_days (#692)
+- Add token_request auth to the api adapter (#691)
+- Declare a pipeline's config class with config_class (#690)
+
+
+### Fixed
+- Bound the plans-table reads of notify, workers and report (#709)
+- Read the JSON behind json_columns once per historize run (#707)
+- Bound the insert_only hour window per hour and judge its layout from the table (#705)
+- Find the incremental watermark on DuckDB (#694)
+
+
+### Performance
+- Take saga maintenance counts from the DML instead of counting first (#716)
+- Skip the table bootstrap on saga plan and cluster the load-info table (#713)
+- Skip unneeded staging and target re-reads in historize (#700)
+
 ## 0.53.0 — 2026-11-27
 
 ### Added
