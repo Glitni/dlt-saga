@@ -617,6 +617,8 @@ A config file is linked to the schema of its adapter. A config with `write_dispo
 
 Every local `saga` invocation writes a full DEBUG transcript to `logs/saga-<timestamp>-<pid>.log` while keeping the terminal at INFO. If a run fails, the file already contains the detail — no need to re-run with `--verbose` to reproduce the failure. `--verbose` only widens what reaches the terminal; the file is always DEBUG.
 
+The file opens with the command line and the dlt-saga build that ran it: the version, and for an editable install its git commit (noting uncommitted changes), for a git install the commit it was installed from. Each pipeline package is listed once as it registers: an installed one (entry point) with its version, described the same way, and a `packages.yml` path with its git commit. The file holds plain text: terminal colors are left out.
+
 File logging is **off** in Cloud Run, in distributed worker mode (`SAGA_WORKER_MODE=true`), and during tests — those environments either capture stdout already or run on ephemeral storage.
 
 | Variable | Default | Description |

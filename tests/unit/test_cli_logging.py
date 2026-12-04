@@ -155,6 +155,35 @@ class TestFileHandlerLifecycle:
         assert "both-marker" in contents
 
 
+class TestColorCodesInMessages:
+    def _log_colored(self) -> None:
+        name = cli_logging.colorize("project.dataset.table", cli_logging.YELLOW)
+        logging.getLogger("dlt_saga.test").info("Loading %s", name)
+        for h in logging.getLogger().handlers:
+            h.flush()
+
+    def test_log_file_gets_plain_text(self, monkeypatch):
+        _force_enable(monkeypatch)
+        cli_logging.configure_cli_logging()
+        buf = _capture_console()
+
+        self._log_colored()
+
+        content = cli_logging.get_log_file_path().read_text(encoding="utf-8")
+        assert "Loading project.dataset.table" in content
+        assert "\x1b" not in content
+        assert cli_logging.YELLOW in buf.getvalue()
+
+    def test_json_message_gets_plain_text(self, monkeypatch):
+        monkeypatch.setenv("SAGA_LOG_FORMAT", "json")
+        cli_logging.configure_cli_logging()
+        buf = _capture_console()
+
+        self._log_colored()
+
+        assert _records(buf)[0]["message"] == "Loading project.dataset.table"
+
+
 class TestFileLoggingGating:
     def test_disabled_in_cloud_run(self, monkeypatch):
         monkeypatch.setenv("K_SERVICE", "saga-service")

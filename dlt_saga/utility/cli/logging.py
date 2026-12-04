@@ -1,6 +1,7 @@
 import json
 import logging
 import os
+import re
 import sys
 import warnings
 from contextlib import contextmanager
@@ -38,6 +39,13 @@ CYAN = "\033[36m"
 MAGENTA = "\033[35m"
 RESET = "\033[0m"
 
+_ANSI_ESCAPE = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]")
+
+
+def strip_ansi(text: str) -> str:
+    """Remove ANSI escape sequences, e.g. the color added by :func:`colorize`."""
+    return _ANSI_ESCAPE.sub("", text)
+
 
 def _is_cloud_run() -> bool:
     """Detect if running inside a Cloud Run service or job."""
@@ -74,6 +82,17 @@ class _ColoredFormatter(logging.Formatter):
             return super().format(record)
         finally:
             record.levelname = levelname
+
+
+class _PlainFormatter(logging.Formatter):
+    """Text formatter for output that isn't a terminal, with colors removed.
+
+    Messages carry color codes in their text (:func:`colorize`, adapters'
+    own), so the codes are stripped from the formatted line.
+    """
+
+    def format(self, record):
+        return strip_ansi(super().format(record))
 
 
 # ---------------------------------------------------------------------------
@@ -170,7 +189,7 @@ class _JsonFormatter(logging.Formatter):
         payload: Dict[str, Any] = {
             "time": created.isoformat(timespec="milliseconds").replace("+00:00", "Z"),
             "severity": record.levelname,
-            "message": record.getMessage(),
+            "message": strip_ansi(record.getMessage()),
             "logger": record.name,
         }
         context = getattr(record, "saga_context", None)
@@ -180,7 +199,7 @@ class _JsonFormatter(logging.Formatter):
             # formatter and the redaction filter see the same rendering.
             record.exc_text = self.formatException(record.exc_info)
         if record.exc_text:
-            payload["exception"] = record.exc_text
+            payload["exception"] = strip_ansi(record.exc_text)
         if record.stack_info:
             payload["stack"] = self.formatStack(record.stack_info)
         return json.dumps(payload, ensure_ascii=False, default=str)
@@ -205,7 +224,7 @@ def _build_console_formatter(fmt: str) -> logging.Formatter:
     if fmt == LogFormat.json.value:
         return _JsonFormatter()
     if _is_cloud_run():
-        return logging.Formatter(_CONSOLE_LOG_FORMAT)
+        return _PlainFormatter(_CONSOLE_LOG_FORMAT)
     return _ColoredFormatter(_CONSOLE_LOG_FORMAT)
 
 
@@ -383,7 +402,7 @@ def _create_file_handler(log_dir: Path) -> Optional[logging.FileHandler]:
         path = log_dir / f"saga-{timestamp}-{pid}.log"
         handler = logging.FileHandler(path, encoding="utf-8")
         handler.setLevel(logging.DEBUG)
-        handler.setFormatter(logging.Formatter(_FILE_LOG_FORMAT))
+        handler.setFormatter(_PlainFormatter(_FILE_LOG_FORMAT))
         global _log_file_path
         _log_file_path = path
         return handler

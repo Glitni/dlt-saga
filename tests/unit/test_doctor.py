@@ -5,6 +5,7 @@ These assert on the structured (symbol, label, detail) tuples passed to the
 width/ANSI/encoding differences.
 """
 
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -203,13 +204,19 @@ class TestDoctorCheckStrayProjectConfig:
 
 @pytest.mark.unit
 class TestDoctorEmitVersion:
-    def test_marks_editable_vs_installed(self):
+    def test_reports_install_and_location(self):
+        import dlt_saga
+
         emit = _CaptureEmit()
-        doctor._doctor_emit_version(emit)
+        with patch(
+            "dlt_saga.utility.provenance.describe_distribution",
+            return_value="1.2.3, editable, git abc123",
+        ):
+            doctor._doctor_emit_version(emit)
         symbol, label, detail = emit.calls[0]
         assert symbol == "✓"
-        assert label.startswith("dlt-saga ")
-        assert ("editable/local" in detail) or ("installed" in detail)
+        assert label == "dlt-saga 1.2.3, editable, git abc123"
+        assert Path(detail) == Path(dlt_saga.__file__).resolve().parent
 
 
 @pytest.mark.unit

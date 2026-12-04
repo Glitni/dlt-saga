@@ -170,13 +170,14 @@ class HistorizeRunner:
         )
 
     @property
+    def _target_fqn(self) -> str:
+        """Unquoted target FQN for messages (``target_table_id`` is SQL-quoted)."""
+        return f"{self.database}.{self.target_schema}.{self.target_table_name}"
+
+    @property
     def _target_display(self) -> str:
-        """Yellow, unquoted target FQN for log lines — matches the ingest
-        "Running for destination" style. (``target_table_id`` is SQL-quoted,
-        so it's for SQL, not display.)
-        """
-        fqn = f"{self.database}.{self.target_schema}.{self.target_table_name}"
-        return colorize(fqn, YELLOW)
+        """Yellow target FQN for log lines; error messages use :attr:`_target_fqn`."""
+        return colorize(self._target_fqn, YELLOW)
 
     def _parse_historize_filters(self) -> Optional[str]:
         """Parse ``historize.filters`` and render to a destination SQL WHERE body."""
@@ -1632,7 +1633,7 @@ class HistorizeRunner:
         if changed:
             lines = [
                 f"Source {self.source_table_id} changed the type of column(s) the "
-                f"historized table {self._target_display} already holds:"
+                f"historized table {self._target_fqn} already holds:"
             ]
             lines += [f"  - {line}" for line in changed]
             lines.append(

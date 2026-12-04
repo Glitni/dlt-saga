@@ -18,6 +18,7 @@ import importlib
 import logging
 import threading
 import types
+from importlib.metadata import EntryPoint
 from typing import Dict, List, Optional, Tuple, Type
 
 logger = logging.getLogger(__name__)
@@ -180,7 +181,6 @@ def _try_import(module_path: str, label: str) -> Optional[Type]:
         logger.debug(f"[Registry] {label}: {module_path} has no pipeline class – {e}")
         return None
 
-    logger.debug(f"[Registry] {label}: found {cls.__name__} in {module_path}")
     return cls
 
 
@@ -219,13 +219,29 @@ def _load_entry_point_pipelines() -> None:
                 base_module = ep.value.split(":")[0]
                 register_namespace(ep.name, base_module, source="entry-point")
                 logger.debug(
-                    "[Registry] entry-point namespace '%s' → '%s'", ep.name, base_module
+                    "[Registry] entry-point namespace '%s' → '%s'%s",
+                    ep.name,
+                    base_module,
+                    _entry_point_source(ep),
                 )
         except Exception as e:
             logger.debug("[Registry] Entry point loading failed: %s", e)
 
         # Mark as loaded only after all registrations are complete.
         _ep_loaded = True
+
+
+def _entry_point_source(ep: EntryPoint) -> str:
+    """The distribution providing an entry point, for its registration log line.
+
+    Skipped when nothing logs at DEBUG: an editable install is described by
+    its git checkout, which runs git.
+    """
+    if ep.dist is None or not logger.isEnabledFor(logging.DEBUG):
+        return ""
+    from dlt_saga.utility.provenance import describe_installed
+
+    return f" ({ep.dist.name} {describe_installed(ep.dist)})"
 
 
 def _ensure_packages_loaded() -> None:
@@ -259,10 +275,6 @@ def get_pipeline_class(
         Pipeline class (a subclass of ``BasePipeline``).
     """
     _ensure_packages_loaded()
-    logger.debug(
-        f"[Registry] Resolving: adapter={adapter!r}, "
-        f"pipeline_group={pipeline_group!r}, config_path={config_path!r}"
-    )
 
     # ------------------------------------------------------------------
     # 1. Explicit adapter
@@ -273,11 +285,7 @@ def get_pipeline_class(
         if module_path:
             try:
                 module = importlib.import_module(module_path)
-                cls = _find_pipeline_class(module)
-                logger.debug(
-                    f"[Registry] namespace: found {cls.__name__} in {module_path}"
-                )
-                return cls
+                return _find_pipeline_class(module)
             except ImportError as e:
                 raise ImportError(
                     f"adapter '{adapter}' resolved to module '{module_path}' "
