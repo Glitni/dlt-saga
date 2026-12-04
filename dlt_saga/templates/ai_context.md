@@ -257,8 +257,10 @@ don't write your own batching or checkpointing for that.
 The window logic is transport-agnostic: a custom-client pipeline (a plain `BasePipeline` with its
 own SDK/HTTP/DB client, not `BaseApiPipeline`) gets the same behaviour by mixing in
 `DateWindowResolver` (from `dlt_saga.pipelines.date_window`), inheriting `DateWindowConfig` on its
-config, exposing a `window_config` property, and calling `resolve_window()` / `iter_days()` from
-`extract_data`. `overlap` = days to re-fetch: 1 is inclusive of the watermark day (default), 0
+config, exposing a `window_config` property, implementing `_fetch_window(start, end)` and
+`_resource(records)`, and returning `window_resources()` from `extract_data`, which handles
+`load_batch_days` too. Don't call `resolve_window()` and load the whole window yourself: that
+ignores `load_batch_days` (saga warns about it). `overlap` = days to re-fetch: 1 is inclusive of the watermark day (default), 0
 resumes after it (only safe with `window_end: yesterday` — `overlap: 0` + `window_end: today` drops
 same-day late rows and is warned about). Because `overlap` re-fetches already-loaded days, pair the
 date-window adapter with `merge`/`scd2`/`+historize` so re-fetched rows reconcile; plain `append`

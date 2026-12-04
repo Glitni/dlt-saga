@@ -28,7 +28,7 @@ class by mixing :class:`DateWindowResolver` into a plain ``BasePipeline``.
 
 import time
 from datetime import date, timedelta
-from typing import Any, ClassVar, Iterable, Iterator, List, Tuple, Type
+from typing import Any, ClassVar, Iterable, Iterator, Tuple, Type
 
 import dlt
 
@@ -72,34 +72,7 @@ class DateWindowApiPipeline(DateWindowResolver, BaseApiPipeline):
         that wraps this method must pass the pairs on one at a time: collecting
         them into a list fetches every batch before the first is loaded.
         """
-        start, end = self.resolve_window()
-
-        if start > end:
-            self.logger.info(
-                f"Window start {start} is after end {end} — nothing to load this run."
-            )
-            return [self._resource([])]
-
-        batches = self.load_batches(start, end)
-        if len(batches) == 1:
-            # Eager (validation, request shape); the returned iterator is lazy.
-            return [self._resource(self._fetch_window(start, end))]
-        return self._iter_batch_resources(batches)
-
-    def _iter_batch_resources(
-        self, batches: List[Tuple[date, date]]
-    ) -> Iterator[Tuple[Any, str]]:
-        """Yield one resource per load batch, fetching a batch when it is asked for."""
-        total = len(batches)
-        for number, (batch_start, batch_end) in enumerate(batches, start=1):
-            self.logger.info(
-                f"Load batch {number}/{total}: {batch_start} -> {batch_end}"
-            )
-            yield self._resource(self._fetch_window(batch_start, batch_end))
-            # Reached only once the batch has been loaded.
-            self.logger.info(
-                f"Load batch {number}/{total} committed: {batch_start} -> {batch_end}"
-            )
+        return self.window_resources()
 
     def _resource(self, records: Iterable[Any]) -> Tuple[Any, str]:
         """Wrap records in this pipeline's dlt resource, with its description."""

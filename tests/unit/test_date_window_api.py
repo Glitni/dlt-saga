@@ -597,3 +597,148 @@ class TestBatchedExtract:
             "Load batch 2/2: 2024-03-04 -> 2024-03-06",
             "Load batch 2/2 committed: 2024-03-04 -> 2024-03-06",
         ]
+
+
+# ---------------------------------------------------------------------------
+# Custom-client hosts: window_resources and the unbatched-window warning
+# ---------------------------------------------------------------------------
+
+
+class _LoaderBase:
+    """Stands in for BasePipeline: loads a resource by draining it."""
+
+    def _process_resource_data(self, resource, description):
+        self.loaded.append(list(resource))
+        return {}, []
+
+
+class _ClientHost(DateWindowResolver, _LoaderBase):
+    """A non-API host that loads its window through window_resources()."""
+
+    def __init__(self, target=None, **cfg):
+        settings = {
+            "start_value_override": "2024-03-01",
+            "end_value_override": "2024-03-07",
+        }
+        settings.update(cfg)
+        self._cfg = DateWindowApiConfig(**_base_cfg(**settings))
+        self.logger = logging.getLogger("test")
+        self.table_name = "events"
+        self.target_writer = target or _target()
+        self.fetched = []
+        self.loaded = []
+
+    @property
+    def window_config(self):
+        return self._cfg
+
+    def extract_data(self):
+        return self.window_resources()
+
+    def _fetch_window(self, start, end):
+        self.fetched.append((start, end))
+        return [{"day": day} for day in self.iter_days(start, end)]
+
+    def _resource(self, records):
+        return iter(records), "Data from the client"
+
+    def load(self):
+        """What BasePipeline.run does with the pairs."""
+        for resource, description in self.extract_data():
+            self._process_resource_data(resource, description)
+
+
+class _OneLoadHost(_ClientHost):
+    """Resolves the window itself and loads it without splitting it."""
+
+    def extract_data(self):
+        start, end = self.resolve_window()
+        return [self._resource(self._fetch_window(start, end))]
+
+
+class _OwnBatchingHost(_ClientHost):
+    """Splits the window itself with load_batches."""
+
+    def extract_data(self):
+        start, end = self.resolve_window()
+        for batch_start, batch_end in self.load_batches(start, end):
+            yield self._resource(self._fetch_window(batch_start, batch_end))
+
+
+def _warnings(caplog):
+    return [r for r in caplog.records if r.levelno == logging.WARNING]
+
+
+@pytest.mark.unit
+class TestWindowResourcesOnCustomClient:
+    def test_batches_without_base_api_pipeline(self):
+        host = _ClientHost(load_batch_days=3)
+
+        host.load()
+
+        assert host.fetched == [
+            (date(2024, 3, 1), date(2024, 3, 3)),
+            (date(2024, 3, 4), date(2024, 3, 6)),
+            (date(2024, 3, 7), date(2024, 3, 7)),
+        ]
+        assert [len(rows) for rows in host.loaded] == [3, 3, 1]
+
+    def test_unset_is_one_load_of_the_whole_window(self):
+        host = _ClientHost()
+
+        host.load()
+
+        assert host.fetched == [(date(2024, 3, 1), date(2024, 3, 7))]
+
+    def test_empty_window_loads_nothing(self):
+        host = _ClientHost(
+            start_value_override="2024-03-08", end_value_override="2024-03-07"
+        )
+
+        host.load()
+
+        assert host.fetched == []
+        assert host.loaded == [[]]
+
+
+@pytest.mark.unit
+class TestUnbatchedWindowWarning:
+    def test_warns_once_before_the_load_when_the_window_is_not_split(self, caplog):
+        host = _OneLoadHost(load_batch_days=3)
+
+        with caplog.at_level(logging.WARNING, logger="test"):
+            host.load()
+
+        assert len(_warnings(caplog)) == 1
+        assert "load_batch_days is set on 'events'" in caplog.text
+        assert host.fetched == [(date(2024, 3, 1), date(2024, 3, 7))]
+
+    @pytest.mark.parametrize("host_class", [_ClientHost, _OwnBatchingHost])
+    def test_silent_when_the_window_is_split(self, host_class, caplog):
+        host = host_class(load_batch_days=3)
+
+        with caplog.at_level(logging.WARNING, logger="test"):
+            host.load()
+
+        assert _warnings(caplog) == []
+        assert len(host.fetched) == 3
+
+    def test_silent_without_load_batch_days(self, caplog):
+        host = _OneLoadHost()
+
+        with caplog.at_level(logging.WARNING, logger="test"):
+            host.load()
+
+        assert _warnings(caplog) == []
+
+    def test_silent_for_an_empty_window(self, caplog):
+        host = _OneLoadHost(
+            load_batch_days=3,
+            start_value_override="2024-03-08",
+            end_value_override="2024-03-07",
+        )
+
+        with caplog.at_level(logging.WARNING, logger="test"):
+            host.load()
+
+        assert _warnings(caplog) == []
