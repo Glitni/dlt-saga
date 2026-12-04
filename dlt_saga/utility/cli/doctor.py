@@ -230,28 +230,18 @@ def _doctor_check_stray_project_config(emit: Callable[..., None]) -> None:
 
 
 def _doctor_emit_version(emit: Callable[..., None]) -> None:
-    """Report the active dlt-saga version and whether it's an editable/local
-    checkout or an installed (PyPI) build.
+    """Report the active dlt-saga version, how it was installed (editable with
+    its git commit, a git install, or from a package index) and where it lives.
 
     This is the fast answer to "which dlt-saga am I actually running?" — the
     exact question that bites when switching between a local editable install
     (``uv pip install -e``) and the pinned release (``uv sync``).
     """
-    from importlib.metadata import PackageNotFoundError, version
-
     import dlt_saga
+    from dlt_saga.utility.provenance import describe_distribution
 
-    try:
-        ver = version("dlt-saga")
-    except PackageNotFoundError:
-        ver = "unknown"
     location = Path(dlt_saga.__file__).resolve().parent
-    # An editable/local checkout lives outside site-packages; a released build
-    # is unpacked into site-packages. Good enough to tell the two apart.
-    kind = (
-        "editable/local" if "site-packages" not in location.as_posix() else "installed"
-    )
-    emit("✓", f"dlt-saga {ver}", f"[{kind}] {location}")
+    emit("✓", f"dlt-saga {describe_distribution('dlt-saga')}", str(location))
 
 
 def _doctor_check_configs(

@@ -6,6 +6,8 @@
 import json
 import logging
 import os
+import shlex
+import sys
 import textwrap
 from datetime import datetime
 from pathlib import Path
@@ -39,6 +41,7 @@ from dlt_saga.utility.cli.logging import (
     configure_cli_logging,
     ensure_utf8_streams,
     get_console_format,
+    get_log_file_path,
     log_context,
     reenable_saga_loggers,
     set_console_format,
@@ -122,6 +125,16 @@ def _app_callback(
     # The subcommand is the process's command; a pipeline's own context
     # (ingest/historize) overrides it for the records and jobs inside its run.
     bind_log_context(command=ctx.invoked_subcommand)
+    if ctx.invoked_subcommand and get_log_file_path() is not None:
+        _log_invocation()
+
+
+def _log_invocation() -> None:
+    """Head the log file with the command line and the dlt-saga build that ran it."""
+    from dlt_saga.utility.provenance import describe_distribution
+
+    logger.info("Command: saga %s", shlex.join(sys.argv[1:]), extra=FILE_ONLY)
+    logger.info("dlt-saga %s", describe_distribution("dlt-saga"), extra=FILE_ONLY)
 
 
 # ---------------------------------------------------------------------------

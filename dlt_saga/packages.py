@@ -179,12 +179,17 @@ def _register_package(entry: PackageEntry, project_root: Path) -> None:
     # and is dev-info ("the loader picked up your package") — not actionable
     # after the first successful run, and pure noise in `saga update-access`
     # where it's the only line between the header and the iteration.
-    logger.debug(
-        "Registered package: %s → %s (from %s)",
-        entry.namespace,
-        base_module,
-        abs_path,
-    )
+    if logger.isEnabledFor(logging.DEBUG):
+        from dlt_saga.utility.provenance import describe_git_checkout
+
+        checkout = describe_git_checkout(abs_path)
+        logger.debug(
+            "Registered package: %s → %s (from %s%s)",
+            entry.namespace,
+            base_module,
+            abs_path,
+            f", {checkout}" if checkout else "",
+        )
 
 
 # Shared with project_config via a dependency-free leaf module (avoids an import
