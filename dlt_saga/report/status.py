@@ -27,21 +27,24 @@ gap — the longest it normally goes without an attempt — and is overdue once
 :data:`OVERDUE_FACTOR` usual gaps have passed since its last attempt. No
 schedule needs to be known.
 
-The usual gap is a high percentile of the gaps between recent attempts, not
-their median. The question is how long a pipeline normally goes *without* a
-run, and the median answers how long it usually goes between two: a pipeline
-run twice a morning, an hour apart, has a median gap of an hour and would be
-"overdue" every afternoon. The percentile still leaves out an occasional
-outage, and learns a weekday-only schedule's weekend — unless runs after a
-long gap are rarer than :data:`USUAL_GAP_QUANTILE` admits, as for an hourly
-weekday job, which then reads as overdue across the weekend.
+The usual gap is a high percentile of each day's longest gap between attempts,
+not the median gap. The question is how long a pipeline normally goes
+*without* a run, and the median answers how long it usually goes between two: a
+pipeline run twice a morning, an hour apart, has a median gap of an hour and
+would be "overdue" every afternoon. Each day counts once however many attempts
+it holds, so a burst of back-to-back runs (an initial load, a backfill, manual
+reruns) can't fill the history with short gaps and make the pipeline overdue
+within hours of every scheduled run. The percentile leaves out an occasional
+outage once the window holds enough days, and learns a weekday-only schedule's
+weekend; a long gap on fewer days than :data:`USUAL_GAP_QUANTILE` admits still
+reads as overdue across it.
 
 The logic here is CLI-agnostic; ``generator.py`` serializes it.
 """
 
 import statistics
 from dataclasses import dataclass, field
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 from typing import Any, Dict, List, Optional, Tuple
 
 from dlt_saga.report.collector import PipelineInfo, ReportData, pipeline_key
@@ -59,12 +62,12 @@ DEFAULT_STALE_AFTER_MINUTES = 1440
 #: attempt.
 OVERDUE_FACTOR = 1.5
 
-#: Percentile of the gaps between attempts taken as the usual gap.
+#: Percentile of the days' longest gaps between attempts taken as the usual gap.
 USUAL_GAP_QUANTILE = 0.9
 
-#: Gaps between attempts needed before a usual gap is trusted. With fewer, one
-#: manual rerun would set it.
-MIN_GAPS = 3
+#: Days on which a gap between attempts ends, needed before a usual gap is
+#: trusted. With fewer, one day of back-to-back runs would set it.
+MIN_GAP_DAYS = 3
 
 #: Longest error excerpt carried per pipeline. The full message is in the report.
 ERROR_MAX_CHARS = 300
@@ -102,8 +105,8 @@ class PipelineStatus:
         last_success_at: Start of the most recent successful attempt.
         last_error: First line of the most recent failure's error, truncated.
         usual_gap_minutes: The longest the pipeline normally goes without an
-            attempt (:data:`USUAL_GAP_QUANTILE` of its gaps), in whole minutes,
-            or None with too few attempts to judge.
+            attempt (:data:`USUAL_GAP_QUANTILE` of each day's longest gap), in
+            whole minutes, or None with too few days of attempts to judge.
         overdue_at: When the pipeline becomes overdue unless attempted again:
             :data:`OVERDUE_FACTOR` usual gaps after its last attempt. Absolute,
             so a consumer can check it against its own clock without knowing
@@ -294,18 +297,20 @@ def _attempts_by_pipeline(
 
 
 def _usual_gap(attempts: List[_Attempt]) -> Optional[timedelta]:
-    """The :data:`USUAL_GAP_QUANTILE` gap between attempts.
+    """The :data:`USUAL_GAP_QUANTILE` of each UTC day's longest gap between attempts.
 
-    None with fewer than :data:`MIN_GAPS` gaps. Interpolated within the observed
-    gaps, so it never exceeds the longest one.
+    A gap belongs to the day it ends on. None with fewer than
+    :data:`MIN_GAP_DAYS` such days. Interpolated within the observed gaps, so it
+    never exceeds the longest one.
     """
-    gaps = [
-        (later.at - earlier.at).total_seconds()
-        for earlier, later in zip(attempts, attempts[1:])
-    ]
-    if len(gaps) < MIN_GAPS:
+    longest_per_day: Dict[date, float] = {}
+    for earlier, later in zip(attempts, attempts[1:]):
+        gap = (later.at - earlier.at).total_seconds()
+        day = later.at.date()
+        longest_per_day[day] = max(gap, longest_per_day.get(day, 0.0))
+    if len(longest_per_day) < MIN_GAP_DAYS:
         return None
-    cuts = statistics.quantiles(gaps, n=100, method="inclusive")
+    cuts = statistics.quantiles(longest_per_day.values(), n=100, method="inclusive")
     usual = cuts[round(USUAL_GAP_QUANTILE * 100) - 1]
     return timedelta(seconds=usual) if usual > 0 else None
 

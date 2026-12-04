@@ -185,26 +185,46 @@ class TestAttemptFolding:
         assert s.last_attempt_at == NOW - timedelta(hours=48)
 
 
+def _hourly(newest: int, oldest: int = 72, **kwargs):
+    """Hourly attempts from ``oldest`` to ``newest`` hours ago."""
+    return [_run(h, **kwargs) for h in range(oldest, newest - 1, -1)]
+
+
 @pytest.mark.unit
 class TestOverdue:
     def test_hourly_pipeline_on_schedule_is_not_overdue(self):
-        s = _only(_data([_run(h) for h in (4, 3, 2, 1)]))
+        s = _only(_data(_hourly(1)))
         assert s.usual_gap_minutes == 60.0
         assert s.is_overdue is False
 
     def test_hourly_pipeline_that_stopped_is_overdue(self):
-        s = _only(_data([_run(h) for h in (8, 7, 6, 5)]))
+        s = _only(_data(_hourly(5)))
         assert s.is_overdue is True
 
-    def test_too_few_intervals_leaves_overdue_unknown(self):
+    def test_too_few_days_leaves_overdue_unknown(self):
         s = _only(_data([_run(h) for h in (30, 20, 10)]))
         assert s.usual_gap_minutes is None
         assert s.is_overdue is None
 
+    def test_many_attempts_on_too_few_days_leave_overdue_unknown(self):
+        s = _only(_data(_hourly(1, oldest=30)))
+        assert s.usual_gap_minutes is None
+
     def test_an_occasional_outage_does_not_set_the_usual_gap(self):
-        hours = [h for h in range(60, 0, -1) if not 30 < h < 40]
+        hours = [h for h in range(14 * 24, 0, -1) if not 30 < h < 40]
         s = _only(_data([_run(h) for h in hours]))
         assert s.usual_gap_minutes == 60.0
+
+    def test_a_burst_of_runs_does_not_set_the_usual_gap(self):
+        """An initial load run back to back, then four attempts each morning:
+        counting gaps, the burst's short ones would outnumber the overnight
+        gaps and make the pipeline overdue within hours of each morning."""
+        burst = [9 * 24 + k / 6 for k in range(60)]
+        mornings = [day * 24 + h for day in range(1, 9) for h in (4, 3, 2, 1)]
+        hours = sorted(burst + mornings, reverse=True)
+        s = _only(_data([_run(h) for h in hours]))
+        assert s.usual_gap_minutes == pytest.approx(21 * 60, abs=1)
+        assert s.is_overdue is False
 
     def test_back_to_back_runs_learn_the_long_gap(self):
         """Twice a morning, an hour apart: a median gap of an hour would make
@@ -264,7 +284,7 @@ class TestNeedsAttention:
         assert payload["counts"]["pipelines"] == 2
 
     def test_listed_most_urgent_first(self):
-        hourly_then_stopped = [_run(h, table="stopped") for h in (9, 8, 7, 6)]
+        hourly_then_stopped = _hourly(6, table="stopped")
         payload = self._payload(
             [
                 _run(2, "failed", table="recovered"),
@@ -320,7 +340,7 @@ class TestRecoveredAt:
 @pytest.mark.unit
 class TestOverdueAt:
     def test_is_absolute_so_consumers_can_check_it_live(self):
-        s = _only(_data([_run(h) for h in (4, 3, 2, 1)]))
+        s = _only(_data(_hourly(1)))
         assert s.usual_gap_minutes == 60
         assert isinstance(s.usual_gap_minutes, int)
         assert s.overdue_at == NOW - timedelta(hours=1) + timedelta(minutes=90)
@@ -330,7 +350,7 @@ class TestOverdueAt:
         """An unlisted pipeline that stops after generation is not in the file;
         next_overdue_at is when the summary may start missing it."""
         runs = [
-            *[_run(h, table="hourly") for h in (4, 3, 2, 1)],
+            *_hourly(1, table="hourly"),
             *[_run(h * 24 + 1, table="daily") for h in (4, 3, 2, 1)],
             *[_run(h, "failed", table="failing") for h in (4, 3, 2, 1)],
         ]
@@ -383,8 +403,8 @@ class TestRecoveredList:
         assert [p["table_name"] for p in payload["recovered"]] == ["later", "earlier"]
 
     def test_recovered_but_overdue_needs_attention(self):
-        runs = [_run(h, table="r") for h in (10, 9, 8)]
-        runs.insert(0, _run(11, "failed", table="r"))
+        runs = _hourly(8, oldest=71, table="r")
+        runs.insert(0, _run(72, "failed", table="r"))
         payload = self._payload(runs, ["r"])
         assert [p["table_name"] for p in payload["needs_attention"]] == ["r"]
         assert payload["recovered"] == []
