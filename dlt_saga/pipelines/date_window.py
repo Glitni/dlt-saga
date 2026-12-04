@@ -5,8 +5,9 @@ the warehouse high-water mark, re-fetch a small overlap, seed the first run,
 honour backfill overrides — has nothing to do with *how* rows are fetched. This
 module provides both halves of that, transport-free:
 
-- :class:`DateWindowConfig` — the config fields the resolver reads.
-- :class:`DateWindowResolver` — a mixin that resolves the ``[start, end]`` window.
+- :class:`DateWindowConfig`: the config fields the resolver reads.
+- :class:`DateWindowResolver`: a mixin that resolves the ``[start, end]`` window
+  and turns it into the resources to load, one per batch.
 
 Both are reused by REST API pipelines (``dlt_saga.pipelines.api.date_window``,
 over ``BaseApiPipeline``) and can be mixed into custom-client pipelines (a plain
@@ -16,7 +17,7 @@ over ``BaseApiPipeline``) and can be mixed into custom-client pipelines (a plain
 import logging
 from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta
-from typing import Any, Iterator, List, Optional, Tuple
+from typing import Any, Callable, Iterable, Iterator, List, Optional, Tuple
 from zoneinfo import ZoneInfo
 
 from dlt_saga.pipelines.base_config import BaseConfig
@@ -144,8 +145,15 @@ class DateWindowConfig(BaseConfig):
 class DateWindowResolver:
     """Mixin: resolve an idempotent ``[start, end]`` date window from the warehouse.
 
-    Mix into any ``BasePipeline`` subclass and call :meth:`resolve_window` /
-    :meth:`iter_days` from ``extract_data``/``fetch_data``. The host must provide:
+    Mix into any ``BasePipeline`` subclass and return :meth:`window_resources`
+    from ``extract_data``: it resolves the window, splits it per
+    ``load_batch_days`` and yields one resource per batch. For that the host
+    implements ``_fetch_window(start, end)`` (the records of one window) and
+    ``_resource(records)`` (the ``(resource, description)`` pair to load). A host
+    that calls :meth:`resolve_window` itself must split the window with
+    :meth:`load_batches`, or ``load_batch_days`` is ignored (and warned about).
+
+    The host must also provide:
 
     - a :attr:`window_config` property returning an object that carries the
       date-window fields (``overlap``, ``timezone``, ``window_end``,
@@ -168,6 +176,14 @@ class DateWindowResolver:
     table_name: str
     target_writer: Any
     logger: Any
+
+    # Implemented by the host for :meth:`window_resources` (declared, not
+    # defined, so a stub never shadows a host's base class).
+    _fetch_window: Callable[[date, date], Iterable[Any]]
+    _resource: Callable[[Iterable[Any]], Tuple[Any, str]]
+
+    # Set when a resolved window still has to be split by load_batches.
+    _window_awaiting_batches: bool = False
 
     @property
     def window_config(self) -> Any:
@@ -222,6 +238,19 @@ class DateWindowResolver:
         return today - timedelta(days=1)
 
     def resolve_window(self) -> Tuple[date, date]:
+        """Resolve the ``[start, end]`` date window to load this run.
+
+        See :meth:`_resolve_window_bounds` for the precedence. A non-empty
+        window under ``load_batch_days`` is remembered until :meth:`load_batches`
+        splits it, so a host that loads it in one go is warned about.
+        """
+        start, end = self._resolve_window_bounds()
+        self._window_awaiting_batches = (
+            bool(getattr(self.window_config, "load_batch_days", None)) and start <= end
+        )
+        return start, end
+
+    def _resolve_window_bounds(self) -> Tuple[date, date]:
         """Resolve the ``[start, end]`` date window to load this run.
 
         Precedence (highest first):
@@ -302,12 +331,64 @@ class DateWindowResolver:
             yield current
             current += timedelta(days=1)
 
+    def window_resources(self) -> Iterable[Tuple[Any, str]]:
+        """Resolve the window and return the ``(resource, description)`` pairs to load.
+
+        One pair per load batch (see :meth:`load_batches`), each fetched through
+        ``_fetch_window`` only when ``BasePipeline.run`` asks for it, i.e. after
+        the batch before it was committed. Return it from ``extract_data`` as is:
+        collecting it into a list fetches every batch before the first is loaded.
+        Window resolution and batching checks run eagerly, so a misconfigured
+        pipeline fails before any fetch.
+        """
+        start, end = self.resolve_window()
+
+        if start > end:
+            self.logger.info(
+                f"Window start {start} is after end {end}: nothing to load this run."
+            )
+            return [self._resource([])]
+
+        batches = self.load_batches(start, end)
+        if len(batches) == 1:
+            return [self._resource(self._fetch_window(start, end))]
+        return self._iter_batch_resources(batches)
+
+    def _iter_batch_resources(
+        self, batches: List[Tuple[date, date]]
+    ) -> Iterator[Tuple[Any, str]]:
+        """Yield one resource per load batch, fetching a batch when it is asked for."""
+        total = len(batches)
+        for number, (batch_start, batch_end) in enumerate(batches, start=1):
+            self.logger.info(
+                f"Load batch {number}/{total}: {batch_start} -> {batch_end}"
+            )
+            yield self._resource(self._fetch_window(batch_start, batch_end))
+            # Reached only once the batch has been loaded.
+            self.logger.info(
+                f"Load batch {number}/{total} committed: {batch_start} -> {batch_end}"
+            )
+
+    def _process_resource_data(self, resource: Any, description: str) -> Any:
+        """Warn before the first load when a batched window was never split."""
+        if self._window_awaiting_batches:
+            self._window_awaiting_batches = False
+            self.logger.warning(
+                f"load_batch_days is set on '{self.table_name}', but this pipeline "
+                "loads its date window without splitting it into batches: the "
+                "whole window is one load, and a failure keeps none of it. The "
+                "adapter has to build its resources with window_resources() or "
+                "load_batches()."
+            )
+        return super()._process_resource_data(resource, description)  # type: ignore[misc]
+
     def load_batches(self, start: date, end: date) -> List[Tuple[date, date]]:
         """Split ``[start, end]`` into the batches to load one at a time.
 
         Consecutive ``(batch_start, batch_end)`` ranges of at most
         ``load_batch_days`` days, oldest first; the whole window as one batch
-        when it is unset. A host yields one resource per batch from
+        when it is unset. :meth:`window_resources` loads one resource per batch;
+        a host building its own resources yields one per batch from
         ``extract_data``: ``BasePipeline.run`` loads each before asking for the
         next, so a batch is committed before the following one is fetched.
 
@@ -315,6 +396,7 @@ class DateWindowResolver:
             ValueError: If ``load_batch_days`` is set on a pipeline whose write
                 disposition or row guard only makes sense for a single load.
         """
+        self._window_awaiting_batches = False
         batch_days = self.window_config.load_batch_days
         if not batch_days:
             return [(start, end)]

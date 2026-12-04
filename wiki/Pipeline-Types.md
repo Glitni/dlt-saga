@@ -324,11 +324,13 @@ periods instead of days), `iter_days()`, `_render_date()`.
 
 The window logic is transport-agnostic. A pipeline that talks to its source
 through its own SDK/HTTP/DB client (a plain `BasePipeline`, not `BaseApiPipeline`)
-gets the same idempotent windowing by mixing in `DateWindowResolver` and calling
-`resolve_window()` / `iter_days()` from `extract_data`. Use the same
-`DateWindowConfig` fields (`overlap`, `timezone`, `window_end`, `on_first_run`,
-`incremental_column`, `initial_value`) on your config, and expose a
-`window_config` property pointing at it:
+gets the same idempotent windowing, `load_batch_days` included, by mixing in
+`DateWindowResolver` and returning `window_resources()` from `extract_data`. Use
+the same `DateWindowConfig` fields (`overlap`, `timezone`, `window_end`,
+`on_first_run`, `incremental_column`, `initial_value`, `load_batch_days`) on your
+config, expose a `window_config` property pointing at it, and implement two
+methods: `_fetch_window(start, end)` returns the records of one window, and
+`_resource(records)` wraps them in the `(resource, description)` pair to load:
 
 ```python
 from dlt_saga.pipelines.base_pipeline import BasePipeline
@@ -344,31 +346,29 @@ class MySourcePipeline(DateWindowResolver, BasePipeline):
         return self.source_config  # carries the DateWindowConfig fields
 
     def extract_data(self):
-        start, end = self.resolve_window()
-        rows = [
-            r for day in self.iter_days(start, end) for r in self.client.fetch(day)
-        ]  # your client
-        return [(dlt.resource(rows, name=self.table_name), "…")]
+        return self.window_resources()
+
+    def _fetch_window(self, start, end):
+        for day in self.iter_days(start, end):
+            yield from self.client.fetch(day)  # your client
+
+    def _resource(self, records):
+        return dlt.resource(records, name=self.table_name), "…"
 ```
+
+`window_resources()` resolves the window, splits it into batches when
+`load_batch_days` is set, and fetches each batch only after the one before it has
+been loaded. Return it as is: collecting it into a list fetches every batch before
+the first is loaded.
 
 `resolve_window()` reads the watermark via `self.destination.get_max_column_value`,
 so the host just needs the standard `BasePipeline` attributes (`destination`,
 `pipeline`, `table_name`).
 
-To support `load_batch_days` in such a pipeline, make `extract_data` a generator
-that yields one resource per batch from `load_batches(start, end)`. Each resource
-is loaded before the next is asked for, so fetch a batch inside the loop:
-
-```python
-def extract_data(self):
-    start, end = self.resolve_window()
-    for batch_start, batch_end in self.load_batches(start, end):
-        rows = self.client.fetch(batch_start, batch_end)
-        yield dlt.resource(rows, name=self.table_name), "…"
-```
-
-`load_batches` returns the whole window as one batch when `load_batch_days` is
-unset, so the same loop serves both cases.
+A pipeline that calls `resolve_window()` itself has to split the window with
+`load_batches(start, end)` and yield one resource per batch, or `load_batch_days`
+has no effect. Saga warns before the load when a window resolved under
+`load_batch_days` was never split.
 
 Some tables in the same adapter may not be windowed, for example a full dump of
 reference data. To stamp them with the run's date, call `window_end_date()` (today
