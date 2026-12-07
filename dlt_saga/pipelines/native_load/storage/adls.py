@@ -1,8 +1,9 @@
 """ADLS Gen2 storage client for the native_load adapter.
 
-Uses Databricks SQL ``LIST`` to enumerate files via the workspace's Unity Catalog
-external location — no Azure SDK or separate auth surface required.  The active
-SQL warehouse that saga already holds for COPY INTO is reused for listing.
+Enumerates files with Databricks SQL ``read_files`` (``binaryFile`` format, file
+metadata only) via the workspace's Unity Catalog external location: no Azure SDK
+or separate auth surface required.  The active SQL warehouse that saga already
+holds for COPY INTO is reused for listing.
 """
 
 import logging
@@ -19,13 +20,20 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
+_BINARY_FILE_SCHEMA = (
+    "path STRING, modificationTime TIMESTAMP, length BIGINT, content BINARY"
+)
+
 
 class AdlsStorageClient(StorageClient):
-    """Lists ADLS Gen2 objects via Databricks SQL ``LIST``.
+    """Lists ADLS Gen2 objects via Databricks SQL ``read_files``.
 
     The active DatabricksDestination's SQL connection is reused.  The workspace
-    must have a Unity Catalog external location (or storage credential) granting
-    LIST + READ_FILES on the configured ``abfss://`` URI.
+    must have a Unity Catalog external location granting READ FILES on the
+    configured ``abfss://`` URI.
+
+    Files whose name starts with ``_`` or ``.`` are skipped, as by every Spark
+    file reader.
 
     ``start_offset`` is ignored — ADLS has no lexicographic listing equivalent.
     Use ``partition_prefix_pattern`` on the pipeline config for efficient
@@ -68,15 +76,20 @@ class AdlsStorageClient(StorageClient):
             else None
         )
 
+        # recursiveFileLookup turns off partition inference, which fails on
+        # folder trees that mix key=value and plain directory names. The schema
+        # is pinned because a prefix holding no files otherwise infers no columns.
         sql = (
-            "SELECT path, size, modification_time "
-            f"FROM LIST('{self._destination.escape_string_literal(uri)}', RECURSIVE => TRUE) "
+            "SELECT path, length, modificationTime "
+            f"FROM read_files('{self._destination.escape_string_literal(uri)}', "
+            "format => 'binaryFile', recursiveFileLookup => true, "
+            f"schema => '{_BINARY_FILE_SCHEMA}') "
             + (f"WHERE ({where_clause}) " if where_clause else "")
             + "ORDER BY path"
         )
 
         logger.debug(
-            "ADLS LIST via Databricks SQL: uri=%r patterns=%r prefilter=%r",
+            "ADLS listing via Databricks SQL read_files: uri=%r patterns=%r prefilter=%r",
             uri,
             matcher.patterns,
             where_clause,
@@ -86,9 +99,9 @@ class AdlsStorageClient(StorageClient):
             rows = self._destination.execute_sql(sql)
         except Exception as exc:
             raise RuntimeError(
-                f"Databricks SQL LIST failed for {uri!r}. "
+                f"Listing {uri!r} through Databricks SQL read_files failed. "
                 "Ensure the workspace has a Unity Catalog external location "
-                f"granting LIST + READ_FILES on this URI. Error: {exc}"
+                f"granting READ FILES on this URI. Error: {exc}"
             ) from exc
 
         for row in rows:
@@ -96,17 +109,7 @@ class AdlsStorageClient(StorageClient):
             if not path:
                 continue
 
-            # Derive full_uri: the path returned by LIST is either relative to the
-            # listed URI or the full abfss:// URI depending on the Databricks
-            # runtime version.  Normalise to full_uri plus the path relative to
-            # the listed URI, which is what the pattern matches against.
-            if path.startswith("abfss://"):
-                full_uri = path
-                rel_path = relative_path(path, root)
-            else:
-                rel_path = path.lstrip("/")
-                full_uri = root + rel_path
-
+            rel_path = relative_path(path, root)
             if not rel_path:
                 continue
 
@@ -115,14 +118,14 @@ class AdlsStorageClient(StorageClient):
                 continue
 
             size = int(row[1]) if row[1] is not None else 0
-            mtime = row[2]  # datetime or milliseconds int depending on runtime
+            mtime = row[2]
 
             # Convert mtime to epoch-millis for a stable generation surrogate.
             generation = _mtime_to_generation(mtime)
 
             yield StorageObject(
                 name=path,
-                full_uri=full_uri,
+                full_uri=path,
                 size=size,
                 generation=generation,
                 updated=mtime,
@@ -130,11 +133,10 @@ class AdlsStorageClient(StorageClient):
 
 
 def _mtime_to_generation(mtime: object) -> int:
-    """Convert a Databricks LIST modification_time to an int generation surrogate.
+    """Convert a listed modification time to an int generation surrogate.
 
-    Databricks returns modification_time as either a datetime object or an integer
-    (epoch milliseconds).  We normalise to epoch-millis so that re-uploading a
-    file produces a different generation, matching the GCS generation contract.
+    Accepts a datetime or an integer (epoch milliseconds).  We normalise to
+    epoch-millis so that re-uploading a file produces a different generation, matching the GCS generation contract.
     """
     if mtime is None:
         return 0

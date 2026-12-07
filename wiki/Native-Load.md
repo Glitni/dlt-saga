@@ -341,7 +341,9 @@ For `replace` pipelines, `--full-refresh` drops and recreates the table just lik
 
 ### Unity Catalog external location
 
-The `native_load` adapter lists ADLS files using Databricks SQL `LIST`, so saga itself never touches Azure credentials. Both listing and `COPY INTO` flow through the Databricks SQL warehouse, which authorises against ADLS via the workspace's UC external location credential.
+The `native_load` adapter lists ADLS files using Databricks SQL `read_files` (file metadata only, `binaryFile` format), so saga itself never touches Azure credentials. Both listing and `COPY INTO` flow through the Databricks SQL warehouse, which authorises against ADLS via the workspace's UC external location credential.
+
+`source_uri` must lie outside the managed storage of any catalog, schema or table: Unity Catalog refuses path-based access there with `LOCATION_OVERLAP`, and a URI above managed storage (such as the root of the container holding it) overlaps it too. Files whose name starts with `_` or `.` are not listed.
 
 Minimal setup:
 
