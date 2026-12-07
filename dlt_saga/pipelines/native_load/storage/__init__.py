@@ -21,7 +21,7 @@ def get_storage_client(
         uri: Source URI (gs://, s3://, or abfss://).
         billing_project: GCS billing project for requester-pays buckets.
         destination: Required for abfss:// URIs — must be a DatabricksDestination
-                     so that listing flows through Databricks SQL LIST.
+                     so that listing flows through Databricks SQL read_files.
         aws_access_key_id: AWS key (plain value or secret URI) for s3:// listing.
         aws_secret_access_key: AWS secret (plain value or secret URI) for s3:// listing.
         aws_region: AWS region for the s3:// client.
@@ -38,7 +38,7 @@ def get_storage_client(
         ):
             raise ValueError(
                 "ABFSS native load requires the Databricks destination "
-                "(listing flows through Databricks SQL LIST via the workspace's "
+                "(listing flows through Databricks SQL read_files via the workspace's "
                 "Unity Catalog external location). "
                 "Ensure destination_type: databricks is set in profiles.yml."
             )

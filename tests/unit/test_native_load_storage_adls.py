@@ -44,7 +44,7 @@ class TestSqlLikePrefilter:
         assert "path LIKE '%.parquet'" in _sql_for("*.parquet")
 
     def test_prefix_pattern_is_suffix_anchored(self):
-        # The LIKE body must not be anchored at the start of the LIST path,
+        # The LIKE body must not be anchored at the start of the listed path,
         # which is absolute or container-relative while the pattern is not.
         assert "path LIKE '%report-%.csv'" in _sql_for("report-*.csv")
 
@@ -132,22 +132,11 @@ class TestAdlsListFiles:
         result = list(client.list_files(uri, ["*.parquet", "*.csv"]))
         assert len(result) == 2
 
-    def test_relative_path_prefixed_with_uri(self):
+    def test_subfolder_file_needs_recursive_pattern(self):
         uri = "abfss://lake@account.dfs.core.windows.net/raw/"
         rows = [
-            _row("file1.parquet", 100),  # path relative to the listed URI
+            _row("abfss://lake@account.dfs.core.windows.net/raw/subdir/file1.parquet")
         ]
-        client = _make_client(rows)
-        result = list(client.list_files(uri, "*.parquet"))
-        assert len(result) == 1
-        assert (
-            result[0].full_uri
-            == "abfss://lake@account.dfs.core.windows.net/raw/file1.parquet"
-        )
-
-    def test_relative_path_in_subfolder_needs_recursive_pattern(self):
-        uri = "abfss://lake@account.dfs.core.windows.net/raw/"
-        rows = [_row("subdir/file1.parquet", 100)]
 
         assert list(_make_client(rows).list_files(uri, "*.parquet")) == []
 
@@ -171,7 +160,7 @@ class TestAdlsListFiles:
 
     def test_prefix_pattern_matches_nested_paths_when_recursive(self):
         # Regression: the LIKE prefilter used to anchor "report-*" at the start
-        # of the LIST path, dropping every row before the glob filter ran.
+        # of the listed path, dropping every row before the glob filter ran.
         uri = "abfss://lake@account.dfs.core.windows.net/raw/"
         root = "abfss://lake@account.dfs.core.windows.net/raw"
         rows = [
@@ -199,8 +188,10 @@ class TestAdlsListFiles:
         list(client.list_files(uri, "*.parquet"))
         call_sql = client._destination.execute_sql.call_args[0][0]
         assert "abfss://lake@account.dfs.core.windows.net/raw/" in call_sql
-        assert "LIST" in call_sql
-        assert "RECURSIVE" in call_sql
+        assert "FROM read_files(" in call_sql
+        assert "format => 'binaryFile'" in call_sql
+        assert "recursiveFileLookup => true" in call_sql
+        assert "schema => 'path STRING," in call_sql
 
     def test_non_abfss_uri_raises(self):
         client = _make_client()
