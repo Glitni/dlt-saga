@@ -1,5 +1,6 @@
 """Configuration for API pipelines."""
 
+import math
 from dataclasses import dataclass, field, fields
 from typing import Any, Dict, Optional
 
@@ -95,6 +96,66 @@ class TokenRequest:
             raise ValueError("auth_token_request.headers must be a mapping")
         if not isinstance(self.token_path, str) or not self.token_path:
             raise ValueError("auth_token_request.token_path must be a non-empty string")
+
+
+@dataclass
+class RateLimit:
+    """The request rate an API allows, which the pipeline stays under.
+
+    A request may be sent when fewer than ``requests`` earlier requests are in
+    flight or got their response within the last ``per_seconds``.
+    """
+
+    requests: int = field(
+        metadata={
+            "description": "Maximum number of requests in any window of per_seconds"
+        },
+    )
+    per_seconds: float = field(
+        metadata={"description": "Length of the window in seconds"},
+    )
+
+    @classmethod
+    def from_value(cls, value: Any) -> "RateLimit":
+        """Build a rate limit from its config mapping."""
+        if isinstance(value, cls):
+            return value
+        if not isinstance(value, dict):
+            raise ValueError(
+                "rate_limit must be a mapping with 'requests' and 'per_seconds', "
+                f"got {type(value).__name__}"
+            )
+        known = [f.name for f in fields(cls)]
+        unknown = sorted(set(value) - set(known))
+        if unknown:
+            raise ValueError(
+                f"rate_limit has unknown key(s) {unknown}; valid keys: {known}"
+            )
+        missing = [key for key in known if key not in value]
+        if missing:
+            raise ValueError(f"rate_limit requires {missing}")
+        return cls(**value)
+
+    def __post_init__(self):
+        """Validate the rate limit."""
+        if (
+            not isinstance(self.requests, int)
+            or isinstance(self.requests, bool)
+            or self.requests < 1
+        ):
+            raise ValueError(
+                f"rate_limit.requests must be an integer >= 1, got {self.requests!r}"
+            )
+        if (
+            not isinstance(self.per_seconds, (int, float))
+            or isinstance(self.per_seconds, bool)
+            or not math.isfinite(self.per_seconds)
+            or self.per_seconds <= 0
+        ):
+            raise ValueError(
+                "rate_limit.per_seconds must be a finite number > 0, "
+                f"got {self.per_seconds!r}"
+            )
 
 
 @dataclass
@@ -259,6 +320,18 @@ class ApiConfig(BaseConfig):
             "Use this to prevent rate limiting when fetching many pages."
         },
     )
+    rate_limit: Optional[RateLimit] = field(
+        default=None,
+        metadata={
+            "description": "The request rate the API allows, e.g. {requests: 10, "
+            "per_seconds: 10}. Requests wait for a free slot instead of running "
+            "into 429s: a request is sent when fewer than 'requests' earlier "
+            "requests are in flight or got their response within the last "
+            "'per_seconds'. Applies to every request the pipeline sends, retries "
+            "and token requests included, across its threads. Retries on 429 "
+            "still apply."
+        },
+    )
 
     # Pagination configuration (optional — omit for single-request endpoints)
     pagination: Optional[Dict[str, Any]] = field(
@@ -294,7 +367,15 @@ class ApiConfig(BaseConfig):
         if not self.endpoint:
             raise ValueError("endpoint is required for API pipelines")
 
-        # Validate numeric bounds
+        self._validate_numeric_bounds()
+        if self.rate_limit is not None:
+            self.rate_limit = RateLimit.from_value(self.rate_limit)
+
+        if self.pagination:
+            _validate_pagination(self.pagination)
+
+    def _validate_numeric_bounds(self) -> None:
+        """Validate the numeric settings."""
         if self.timeout < 1:
             raise ValueError(f"timeout must be >= 1, got {self.timeout}")
         if self.max_table_nesting < 0:
@@ -309,9 +390,6 @@ class ApiConfig(BaseConfig):
             )
         if self.page_delay < 0:
             raise ValueError(f"page_delay must be >= 0, got {self.page_delay}")
-
-        if self.pagination:
-            _validate_pagination(self.pagination)
 
     def _normalize_and_validate_auth(self) -> None:
         """Coerce credential fields to SecretStr and validate the auth block."""

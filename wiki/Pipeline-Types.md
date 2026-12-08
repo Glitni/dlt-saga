@@ -188,6 +188,32 @@ pagination:
 `stop_path` works with every pagination type; the current page's records are
 always yielded before stopping.
 
+### Rate limits
+
+When the API documents a request rate, declare it and the pipeline stays under
+it instead of running into `429` responses and backing off:
+
+```yaml
+rate_limit:
+  requests: 10        # at most 10 requests...
+  per_seconds: 10     # ...in any 10 seconds
+```
+
+A request is sent when fewer than `requests` earlier requests are still waiting
+for a response or got one within the last `per_seconds`; otherwise it waits for
+a slot. Counting from the response rather than the send keeps the API's count
+under the limit even when response times vary. The limit covers every request
+the pipeline sends: pages, requests an adapter sends through `_send_request`,
+retries and token requests, across all of the pipeline's threads.
+
+The limit is per pipeline. Pipelines that share an API's budget (for example a
+per-account limit) don't coordinate, so give each a share of it. Retries on
+`429` still apply, for limits that are shared with other clients or not known in
+advance.
+
+`page_delay` only spaces the pages of one paginated request; prefer
+`rate_limit` when the API states its limit.
+
 ### Incremental loading
 
 Enable `incremental` and name the column whose high-water mark seeds the cursor.
