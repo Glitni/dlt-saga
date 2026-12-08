@@ -6,10 +6,14 @@ validate latest-event-wins dedup — notably that a trailing 'failed' row re-ena
 a file for retry rather than being shadowed by its own 'started' row.
 """
 
+from datetime import datetime, timezone
+from unittest.mock import patch
+
 import pytest
 
 from dlt_saga.destinations.duckdb.config import DuckDBDestinationConfig
 from dlt_saga.destinations.duckdb.destination import DuckDBDestination
+from dlt_saga.pipelines.native_load import state
 from dlt_saga.pipelines.native_load.state import NativeLoadStateManager, make_load_id
 
 _DS = "nl_state"
@@ -91,6 +95,33 @@ class TestLatestView:
 
         assert [e.status for e in events] == ["success"]
         assert not hasattr(events[0], "rn")
+
+    @pytest.mark.parametrize("outcome", ["success", "failed"])
+    def test_terminal_event_wins_at_the_started_timestamp(self, state_manager, outcome):
+        """A load that finishes within the clock's resolution."""
+        rows = [("gs://b/f1.parquet", "20240101", 1)]
+        instant = datetime(2026, 1, 1, tzinfo=timezone.utc)
+
+        class _FrozenClock(datetime):
+            @classmethod
+            def now(cls, tz=None):
+                return instant
+
+        with patch.object(state, "datetime", _FrozenClock):
+            load_ids, started = state_manager.record_loads_started_bulk("p", rows)
+            if outcome == "success":
+                state_manager.record_loads_success_bulk(
+                    "p", rows, load_ids, "job", {}, started
+                )
+            else:
+                state_manager.record_loads_failed_bulk(
+                    "p", rows, load_ids, error="boom", started_at=started
+                )
+
+        view_id = state_manager._dest.get_full_table_id(_DS, state_manager._view)
+        events = state_manager._dest.execute_sql(f"SELECT * FROM {view_id}")
+
+        assert [e.status for e in events] == [outcome]
 
 
 @pytest.mark.integration
