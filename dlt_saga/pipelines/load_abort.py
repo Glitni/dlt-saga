@@ -1,4 +1,6 @@
-"""Abort a load package whose load failed terminally before any job ran.
+"""Discarding load packages a run must not leave behind.
+
+Abort a load package whose load failed terminally before any job ran.
 
 dlt's ``load.auto_abort_on_terminal_error`` aborts a package when one of its
 *jobs* fails terminally. A terminal error while the load is still being set up
@@ -17,6 +19,42 @@ import logging
 from typing import Any
 
 logger = logging.getLogger(__name__)
+
+
+class LoadAbandonedError(RuntimeError):
+    """A load saga refused before anything was written.
+
+    A genuine run failure, recorded as one so it reaches ``saga report`` and
+    ``--select "state:failed"``. Its message says what happened and what to
+    check, so the callers that print tracebacks leave it to the run summary.
+    """
+
+
+def discard_pending_packages(pipeline: Any, target: str) -> bool:
+    """Drop *pipeline*'s pending load packages so no later run picks them up.
+
+    ``abort_packages`` also rolls local state back to before the oldest
+    discarded package, so an incremental source re-extracts it.
+
+    Args:
+        pipeline: dlt Pipeline instance.
+        target: Pipeline or table name, for the log message.
+
+    Returns:
+        False when the packages could not be dropped.
+    """
+    try:
+        pipeline.abort_packages()
+    except Exception as exc:
+        logger.error(
+            "Could not drop the rejected load package for %s: %s. The next "
+            "run will pick it up unless it is cleared manually "
+            "(`saga destroy` or deleting the pipeline working directory).",
+            target,
+            exc,
+        )
+        return False
+    return True
 
 
 def abort_after_terminal_load_failure(pipeline: Any, exc: BaseException) -> bool:

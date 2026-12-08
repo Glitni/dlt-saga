@@ -67,6 +67,7 @@ Other ways to avoid repeating yourself: [`dev:` override blocks](#dev-overrides)
 | `primary_key` | string/list | — | Primary key column(s) for merge/historize. Created NOT NULL at ingest |
 | `nullable_key_columns` | string/list | — | `primary_key` column(s) that may be NULL, for a composite key with a legitimately absent part. Kept nullable at ingest and compared null-safe by historize — see [Composite keys with a NULL part](Historize#composite-keys-with-a-null-part) |
 | `min_rows` | int | — | Minimum rows a load must carry. Checked before anything is written; a short load is abandoned with the target left intact and the run failed. Guards `replace` against emptying the table and scd2 against retiring keys that failed to arrive — see [Guarding against short loads](#guarding-against-short-loads-min_rows) |
+| `schema_contract` | string/map | — | What a load may change in the table's schema: `evolve` (default), `freeze`, `discard_row` or `discard_value`, for everything or per `tables` / `columns` / `data_type`. See [Freezing the schema](#freezing-the-schema-schema_contract) |
 | `partition_column` | string | — | BigQuery partition column |
 | `cluster_columns` | list | — | BigQuery cluster columns (max 4) |
 | `partition_expiration_days` | int | inherited from profile | BigQuery only. Sets `time_partitioning.expiration_ms` on the created table. Honored on first `CREATE TABLE` for both dlt-managed pipelines and `native_load`, and reconciled on every subsequent run — changing or unsetting the value emits `ALTER TABLE ... SET OPTIONS(partition_expiration_days = ...)` against the existing table. Pipeline-level value overrides the profile default. Has no effect on Iceberg tables. |
@@ -94,7 +95,7 @@ Key order doesn't affect behavior, but ordering keys by concern keeps configs sc
 1. **Documentation & selection** — `tags`, `description`, `classification`, `meta`, `persist_docs`
 2. **Ingest** — source connection/query fields, then incremental logic (`incremental`, `incremental_column`, `initial_value`, `dev`)
 3. **Historization & load** — keys (`primary_key`/`merge_key`), `merge_strategy`, `min_rows`, physical-table hints (`partition_column`, `cluster_columns`), `historize`
-4. **Schema** — `columns`
+4. **Schema** — `schema_contract`, `columns`
 
 ### Column Hints
 
@@ -338,6 +339,68 @@ Because the run fails, whatever already alerts you to failed pipelines (`on_pipe
 - Duplicate primary keys in a batch make the count overstate the surviving rows (four rows across two keys leave two open after an scd2 merge), so the guard errs permissive and never trips on a batch that would have been large enough.
 - `append` and the non-scd2 merge strategies accept `min_rows` too, where it simply means "rows in this load". They have no silent-destruction problem, so it is a data-quality assertion there rather than a safety net.
 - [`native_load`](Native-Load) supports `min_rows` too, but enforces it differently: it bypasses dlt entirely, so instead of checking a staged load it counts the source files before writing. See [Guarding a native_load](Native-Load#guarding-against-short-loads-min_rows) for the cost and the destination support.
+
+### Freezing the schema (`schema_contract`)
+
+By default a load may change the table's schema: a new field in the source becomes a new column, and a value that does not fit its column's type lands in a variant column (`amount__v_text`). `schema_contract` is [dlt's schema contract](https://dlthub.com/docs/general-usage/schema-contracts), set per pipeline or inherited from `saga_project.yml`, and decides what happens instead.
+
+```yaml
+schema_contract: freeze            # one mode for everything
+```
+
+```yaml
+schema_contract:                   # or one mode per entity; an entity left out evolves
+  columns: evolve
+  data_type: freeze
+```
+
+| Entity | What it covers |
+|--------|----------------|
+| `tables` | A new table, such as a nested child table. The pipeline's own table is always created by its first load |
+| `columns` | A new column on an existing table |
+| `data_type` | A value that does not fit its column's type (the variant-column case), or a changed type, nullability or precision of an existing column |
+
+| Mode | What a load that would change the schema does |
+|------|-----------------------------------------------|
+| `evolve` | Changes it. The default |
+| `freeze` | Fails the run before anything is written |
+| `discard_row` | Loads without the rows that would change it |
+| `discard_value` | Loads the rows without the offending values |
+
+A frozen run fails with the entity, table and column, and what to do about it:
+
+```
+Schema contract violated. In schema `shop_orders`: In Table: `orders` Column: `discount` .
+Contract on `columns` with `contract_mode=freeze` is violated. Can't add table column
+`discount` to table `orders` because `columns` are frozen. The load was abandoned before
+writing, so the target is unchanged. To accept the column, declare it under `columns:`
+with a `data_type`.
+```
+
+The refused load is discarded, so the next run extracts from the source again, and the run is recorded as failed like any other.
+
+**Which columns are frozen.** The columns of the table after its first load, plus any added while `columns` could evolve. Three things are always let through:
+
+- A table's first load creates all of its columns, declared or not.
+- A column declared under [`columns:`](#column-hints) with a `data_type` is accepted. This is how a wanted column is added: declare it, and the next load creates it.
+- Columns the framework adds itself (`_dlt_ingested_at` and the other `_dlt_` columns).
+
+```yaml
+schema_contract: freeze
+columns:
+  discount:
+    data_type: decimal       # admits the new column
+```
+
+**Notes.**
+
+- A field that has only ever been NULL has no type yet, so it is not part of the table. Its first real value counts as a new column.
+- A column that disappears from the source is not a violation. It loads as NULL.
+- The contract covers what a load would add or change, not the values themselves. A source that puts the wrong value in the right column still loads if the value fits the type.
+- For sources read as Arrow tables (`database`, CSV and Parquet files) with `data_type` restricted too, a column declared to admit it must carry the `precision` and `scale` the data has where its type has them: a decimal, or an integer narrower than 64 bits. `data_type` compares those, and the failed run's message prints the incoming column with the values to copy. Other types need only `data_type`.
+- `discard_row` and `discard_value` drop data without failing the run, and saga does not report what was dropped. `saga validate` warns about them.
+- With a contract on `tables` or `columns`, each run reads the pipeline's stored schema from the destination once more before loading.
+- [`native_load`](Native-Load) and historize-only pipelines do not load through dlt and ignore the key, so one inherited from `saga_project.yml` does not cover them. `saga validate` warns when such a pipeline's own config sets it. A historized table always follows the columns of its source.
 
 ### Databricks insert API
 

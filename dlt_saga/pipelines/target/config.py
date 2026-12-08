@@ -8,6 +8,11 @@ from dlt_saga.pipeline_config.base_config import (
     BASE_WRITE_DISPOSITIONS,
     DEFAULT_WRITE_DISPOSITION,
 )
+from dlt_saga.pipelines.schema_contract import (
+    ENTITIES,
+    MODES,
+    validate_schema_contract,
+)
 from dlt_saga.utility.column_docs import compose_description
 from dlt_saga.utility.secrets.redaction import redact
 
@@ -247,6 +252,40 @@ class TargetConfig:
         },
     )
 
+    # Schema contract
+    schema_contract: Optional[Union[str, Dict[str, str]]] = field(
+        default=None,
+        metadata={
+            "description": (
+                "dlt schema contract for the ingested table: what a load may "
+                "change in its schema. Either one mode for everything or a "
+                "mapping of 'tables' (a new table), 'columns' (a new column on "
+                "an existing table) and 'data_type' (a value that does not fit "
+                "its column's type, or a changed column type) to a mode; an "
+                "entity left out evolves. Modes: 'evolve' allows the change "
+                "(the default), 'freeze' fails the run before anything is "
+                "written, 'discard_row' drops the rows that would change the "
+                "schema, 'discard_value' drops only the offending values. A "
+                "table's first load always creates its columns, and a column "
+                "declared under 'columns' with a data_type is always accepted, "
+                "so adding it to the config is how a new column is admitted. "
+                "Ignored by native_load and historize-only pipelines, which do "
+                "not load through dlt."
+            ),
+            "oneOf": [
+                {"type": "string", "enum": list(MODES)},
+                {
+                    "type": "object",
+                    "properties": {
+                        entity: {"type": "string", "enum": list(MODES)}
+                        for entity in ENTITIES
+                    },
+                    "additionalProperties": False,
+                },
+            ],
+        },
+    )
+
     # Replace strategy
     replace_strategy: Optional[ReplaceStrategy] = field(
         default=None,
@@ -466,6 +505,7 @@ class TargetConfig:
         self._validate_column_identifiers()
         self._validate_insert_api()
         self._validate_min_rows()
+        validate_schema_contract(self.schema_contract)
         self._normalize_keys()
         self._validate_nullable_key_columns()
         self._normalize_enums()

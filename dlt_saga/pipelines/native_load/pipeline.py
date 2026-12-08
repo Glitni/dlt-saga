@@ -276,12 +276,12 @@ class NativeLoadPipeline(BasePipeline):
             return [self._build_load_info_entry(loaded=total_rows)]
 
         except Exception as exc:
-            from dlt_saga.pipelines.row_guard import MinRowsNotMetError
+            from dlt_saga.pipelines.load_abort import LoadAbandonedError
 
-            # A tripped row guard is an expected outcome with a self-explanatory
+            # An abandoned load is an expected outcome with a self-explanatory
             # message; it is still a real run failure, just not one a traceback
             # helps with. Matches the dlt-based path in BasePipeline.run.
-            if not isinstance(exc, (ValueError, MinRowsNotMetError)):
+            if not isinstance(exc, (ValueError, LoadAbandonedError)):
                 self.logger.error("Native load failed: %s", exc, exc_info=True)
             raise
 
