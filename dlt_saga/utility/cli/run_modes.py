@@ -283,15 +283,9 @@ def _run_historize_safe(
 
 def _calculate_task_count(configs: List[PipelineConfig]) -> int:
     """Calculate the number of tasks needed for the given pipeline configs."""
-    task_groups = set()
-    ungrouped_count = 0
-    for config in configs:
-        task_group = config.config_dict.get("task_group")
-        if task_group:
-            task_groups.add(task_group)
-        else:
-            ungrouped_count += 1
-    return len(task_groups) + ungrouped_count
+    from dlt_saga.utility.orchestration.execution_plan import _group_into_task_units
+
+    return len(_group_into_task_units(configs))
 
 
 def _build_task_assignments(configs: List[PipelineConfig]) -> List[Dict]:

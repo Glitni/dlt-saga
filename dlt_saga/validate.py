@@ -539,6 +539,24 @@ def _validate_task_concurrency(
             result.errors.extend(messages)
 
 
+def _validate_deletion_keys(
+    configs: List[PipelineConfig],
+    source: ConfigSource,
+    by_name: Dict[str, ValidationResult],
+) -> None:
+    """Attach problems with a config's ``historize.deletion_keys`` pipelines.
+
+    Checked against every enabled config of the project: the pipeline a
+    selected config reads key sweeps from is usually not selected itself.
+    """
+    from dlt_saga.utility.deletion_keys import deletion_key_problems
+
+    for name, messages in deletion_key_problems(configs, source).items():
+        result = by_name.get(name)
+        if result is not None:
+            result.errors.extend(messages)
+
+
 def _validate_profile_job_labels() -> List[ValidationResult]:
     """Check the active target's ``job_labels`` and ``dataset_labels`` against
     its destination's rules.
@@ -642,6 +660,8 @@ def validate_pipeline_configs(
       table (errors, attached to each involved config in the selection).
     * **Task concurrency** — an invalid ``task_concurrency``, or members of one
       ``task_group`` disagreeing on it (errors, attached to each affected config).
+    * **Deletion keys** — a ``historize.deletion_keys`` pipeline that doesn't
+      exist, or whose loads can't be read as key sweeps (errors).
     * **Deprecated config keys** — legacy alias keys in the selected config files
       and in ``saga_project.yml`` / ``profiles.yml`` (warnings; aliases still
       resolve).
@@ -673,6 +693,7 @@ def validate_pipeline_configs(
     by_name = {r.pipeline_name: r for r in results}
     collision_results = _validate_collisions(configs, source, environments, by_name)
     _validate_task_concurrency(configs, source, by_name)
+    _validate_deletion_keys(configs, source, by_name)
     project_results = _validate_legacy_keys(configs, source, by_name)
     label_results = _validate_profile_job_labels()
 

@@ -105,6 +105,7 @@ saga historize --select "filesystem__snapshots__companies"
 |------------|---------------------|-----------------------------------|
 | `full` (default) | Every record that exists at that time | Was deleted (a deletion marker with `track_deletions`); if it returns later, it opens a new version even with unchanged values |
 | `incremental` | Only the records sent in that delivery: new, changed or re-sent | Means nothing — it simply wasn't sent |
+| `incremental` with [`deletion_keys`](#deletions-on-an-incremental-source-deletion_keys) | The same, plus a second pipeline whose loads each list every key in the source | Means nothing; a key missing from a key sweep was deleted |
 
 ```yaml
 # configs/streams/orders.yml — each load carries only the orders that changed
@@ -118,7 +119,7 @@ historize:
   delivery: incremental
 ```
 
-Under `incremental`, SCD2 opens a new version only when a record's values change. Deletion detection, gap-driven reappearance and `merge_key` all read a record's absence, so they don't apply: `track_deletions` defaults to `false` and `track_deletions: true` or a `merge_key` is rejected.
+Under `incremental`, SCD2 opens a new version only when a record's values change. Deletion detection, gap-driven reappearance and `merge_key` all read a record's absence, so they don't apply: `track_deletions` defaults to `false` and `track_deletions: true` or a `merge_key` is rejected. To track deletions on such a source, see [Deletions on an incremental source](#deletions-on-an-incremental-source-deletion_keys).
 
 Setting `full` on an incremental source is what to avoid: every record not re-sent in a batch would get a deletion marker, and every unchanged re-send after a gap would open a redundant version.
 
@@ -298,12 +299,13 @@ historize:
 | `delivery` | `historize:` | `full` | `full`: each snapshot is a complete copy of the source; `incremental`: each holds only the records sent in it. See [Delivery: full vs incremental](#delivery-full-vs-incremental) |
 | `track_deletions` | `historize:` | `true` (`scd2`, `full`) | Emit deletion marker rows when a key disappears (`scd1`: opt-in, flags the key's row). Requires `delivery: full` |
 | `merge_key` | `historize:` | — | Subset of `primary_key` that scopes deletion / reappearance detection. Requires `delivery: full`; under `scd1` also `track_deletions: true`. See [Scoping deletion detection (`merge_key`)](#scoping-deletion-detection-merge_key) |
+| `deletion_keys` | `historize:` | — | `delivery: incremental` only: pipelines whose loads are key sweeps, each entry `{pipeline, scope: {column}, max_deleted_fraction}`. A stored key missing from a sweep is deleted at that sweep. See [Deletions on an incremental source](#deletions-on-an-incremental-source-deletion_keys) |
 | `detect_late_arrivals` | `historize:` | unset | Late snapshots below the watermark: unset = detect + warn, `true` = detect + rewind-and-replay, `false` = skip detection (`insert_only`: unset and `true` both insert the late rows). See [Late-arriving snapshots](#late-arriving-snapshots) |
 | `late_arrival_window_days` | `historize:` | — | How many days behind the watermark a late snapshot may be and still replay automatically; older ones are ignored with a warning. Omit for no bound. Under `insert_only` it bounds the detection read: older late rows are neither inserted nor reported |
 | `arrival_column` | `historize:` | `_dlt_ingested_at` | Column holding each row's warehouse arrival time, used for late-arrival detection |
 | `valid_from_column` | `historize:` | `_dlt_valid_from` | Name of the SCD2 valid-from column in the output table |
 | `valid_to_column` | `historize:` | `_dlt_valid_to` | Name of the SCD2 valid-to column in the output table |
-| `is_deleted_column` | `historize:` | `_dlt_is_deleted` | Name of the soft-delete marker column in the output table (`scd1`: only with `track_deletions: true`) |
+| `is_deleted_column` | `historize:` | `_dlt_is_deleted` | Name of the soft-delete marker column in the output table (`scd1`: only with `track_deletions: true` or `deletion_keys`) |
 | `table_format` | `historize:` | inherited | Table format for the SCD2 output table. Overrides the profile-level setting. See [Table format](#table-format) |
 | `schema_name` | `historize:` | — | Write the historized table to this schema instead of the source schema (used directly in prod, sandbox-composed in dev). Legacy alias: `output_schema` |
 | `table_name` | `historize:` | — | Explicit name for the historized output table (overrides the auto-generated name). Legacy alias: `output_table` |
@@ -644,6 +646,68 @@ When `track_deletions: true`, a key disappearing from the source produces a **se
 - `_dlt_valid_to = NULL` (open-ended) until the key reappears
 
 This cleanly separates "this version ended" from "this record was deleted." Closed change rows always have `_dlt_is_deleted = FALSE`. When the key reappears, the deletion marker is closed like any other change row.
+
+### Deletions on an incremental source (`deletion_keys`)
+
+An incremental source only sends what is new or changed, so a deleted record simply stops arriving and its last version stays open. To find those deletions, add a second pipeline that loads the source's keys, and list it under `deletion_keys`:
+
+```yaml
+# configs/api/orders.yml: the incremental feed
+tags: [daily]
+write_disposition: append+historize
+primary_key: [order_id]
+
+historize:
+  delivery: incremental
+  deletion_keys:
+    - pipeline: api__orders_keys
+```
+
+```yaml
+# configs/api/orders_keys.yml: every key in the source, loaded weekly
+tags: [weekly]
+write_disposition: append
+min_rows: 1000        # a sweep that comes back nearly empty is abandoned
+# source settings that fetch only the key column(s)
+```
+
+Each load of the key pipeline is one **key sweep**. When historize runs, it applies every sweep it hasn't applied yet:
+
+- A stored key missing from a sweep gets a deletion marker dated at the sweep (`_dlt_valid_from` = the sweep's load time). Under `scd1` the key's row is flagged instead.
+- A deleted key that is back in a later sweep is reopened from that sweep, with the values it was last seen with. A deleted key the source re-sends is live again from that delivery, whether or not its values changed.
+- A run with a new sweep and no new source rows still applies the sweep. A run with no new sweep does nothing extra.
+
+**The key pipeline** is an ordinary pipeline config, with any adapter:
+
+- Its table carries the `primary_key` columns of the pipeline that lists it, under the same names.
+- `write_disposition` is `append` or `replace`, and each load is one complete sweep: `merge` and `load_batch_days` are rejected by `saga validate`. With `append`, a `--full-refresh` of the historized table rebuilds every deletion at the sweep that found it. With `replace` only the latest sweep exists, so a rebuild dates every deletion at that sweep.
+- It runs on its own schedule through its tags. In an orchestrated run (`saga run --orchestrate`, `saga plan`) it is placed in the same task as the pipeline that lists it, so a sweep ingested in a run is the one that run's historization reads.
+
+**Sweeping only recent records.** A sweep of every key can be expensive. A key pipeline may load only the keys of records created or changed within a window, together with that column, and declare it as the sweep's scope:
+
+```yaml
+historize:
+  delivery: incremental
+  deletion_keys:
+    - pipeline: api__orders_keys_recent   # tags: [daily], keys modified in the last 2 months
+      scope: {column: modified_at}
+    - pipeline: api__orders_keys          # tags: [monthly], every key
+```
+
+A stored version is then judged by a sweep only when its own `modified_at` is at or above the oldest `modified_at` in that sweep, so the window is read from what the sweep fetched and is declared nowhere else. Use a column that never decreases for a record, such as a created or modified timestamp. A deletion among the very oldest records of a window can be missed by that sweep; the sweep of every key finds it. The same setting keeps a source with rolling content (say, the last three years) from having its aged-out records marked as deleted: scope the sweep on the column the source's retention follows.
+
+**Guarding against a bad sweep.** `min_rows` on the key pipeline abandons a load that comes back nearly empty. `max_deleted_fraction` on the entry (above 0, below 1; off by default) covers a sweep that is only partly complete: when a sweep would delete more than that share of the keys it judges, it is skipped and the run fails, naming the sweep. A key missing from several sweeps applied in one run counts once, at the first. If the deletions are real, raise the limit and apply the sweep with `--historize-from <its timestamp>`; a later sweep that still lacks the same keys deletes them as well.
+
+**Rules and limits:**
+
+- Requires `delivery: incremental`, `strategy: scd2` or `scd1`, and a `snapshot_column` that is the load time (the default `_dlt_ingested_at`), since a sweep is dated by when it was loaded.
+- `track_deletions` keeps its meaning (a key missing from a snapshot of the source itself) and stays rejected under `delivery: incremental`.
+- A sweep does not judge the versions written by the newest load before it: that load may still have been reading the source when the sweep did. Those keys are judged by the next sweep.
+- A sweep that returns no keys loads no rows, so it does not exist for historize: "everything was deleted" is not detected.
+- The pipeline's own `_dlt_ingested_at` must be the time of the load. A filesystem source stamps it from the file's path or modification date instead, and a sweep can then not be ordered against its versions: don't combine `deletion_keys` with such a source.
+- Under `scd1`, a source row stamped earlier than a sweep that has already changed its key's row is ignored, like any version older than the stored one.
+- A key table that doesn't exist yet (its pipeline has not run) means no sweeps: the run goes ahead and says so.
+- Adding or changing `deletion_keys` on an `scd2` table applies from the next run. On an `scd1` table it adds `_dlt_is_deleted`, which requires `--full-refresh`.
 
 ---
 

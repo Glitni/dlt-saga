@@ -101,7 +101,10 @@ def _group_into_task_units(
     ``task_group``) or all pipelines sharing the same ``task_group``. Group
     membership preserves first-seen order so task-group composition is
     deterministic; cross-unit ordering is decided later by interleaving.
+    A pipeline's ``historize.deletion_keys`` pipelines join its unit.
     """
+    from dlt_saga.utility.deletion_keys import merge_key_pipeline_units
+
     grouped: Dict[str, List[PipelineConfig]] = {}
     units: List[List[PipelineConfig]] = []
     for config in pipeline_configs:
@@ -113,7 +116,7 @@ def _group_into_task_units(
             grouped[task_group].append(config)
         else:
             units.append([config])
-    return units
+    return merge_key_pipeline_units(units)
 
 
 @dataclass
@@ -459,11 +462,13 @@ class ExecutionPlanManager:
 
         for task_index, unit in enumerate(self._interleave_task_units(task_units)):
             if len(unit) > 1:
-                # Surface the group name from the first pipeline (all members
-                # share it). Helpful for operators tailing logs.
+                # Surface the group name from the first pipeline. Helpful for
+                # operators tailing logs. A unit without one was formed by
+                # historize.deletion_keys.
                 group_name = unit[0].config_dict.get("task_group")
+                label = f"Task group '{group_name}'" if group_name else "Linked"
                 logger.info(
-                    f"Task group '{group_name}': {len(unit)} pipelines "
+                    f"{label}: {len(unit)} pipelines "
                     f"will run in parallel in task {task_index}"
                 )
             for config in unit:

@@ -8,7 +8,7 @@ import json
 import logging
 import time
 from datetime import datetime, timezone
-from typing import TYPE_CHECKING, Any, Dict, List, Optional, Tuple
+from typing import TYPE_CHECKING, Any, Dict, List, Mapping, Optional, Tuple
 
 from dlt_saga.historize.column_types import (
     ColumnType,
@@ -21,7 +21,9 @@ from dlt_saga.historize.column_types import (
 from dlt_saga.historize.config import HistorizeConfig
 from dlt_saga.historize.historize_only import HistorizeOnlyConfig, is_historize_only
 from dlt_saga.historize.sql import (
+    KEY_SWEEP_STAMP_COLUMN,
     HistorizeSqlBuilder,
+    KeySweepBatch,
     build_source_relation,
     failed_cast_alias,
 )
@@ -73,8 +75,21 @@ class HistorizeRunner:
         partial_refresh: bool = False,
         historize_from: Optional[str] = None,
         log_prefix: Optional[str] = None,
+        deletion_key_tables: Optional[Mapping[str, Tuple[str, str]]] = None,
     ):
         self.pipeline_name = pipeline_name
+        # Per deletion_keys pipeline, the (schema, table) holding its sweeps.
+        self.deletion_key_tables: Dict[str, Tuple[str, str]] = dict(
+            deletion_key_tables or {}
+        )
+        # Per deletion_keys pipeline, the newest sweep applied; read per run.
+        self._consumed_key_sweeps: Dict[str, str] = {}
+        # What max_deleted_fraction rejected this run, as message fragments.
+        self._rejected_key_sweeps: List[str] = []
+        # The log entry of the run's own step, held until its key sweeps are
+        # applied; only held while the flag is set.
+        self._hold_log_entry = False
+        self._held_log_entry: Optional[HistorizeLogEntry] = None
         self.config = historize_config
         self.config_dict = config_dict or {}
         self.destination = destination
@@ -303,11 +318,11 @@ class HistorizeRunner:
                     "they first appeared in)."
                 ),
             }
-            if c.track_deletions:
+            if c.emits_is_deleted:
                 descriptions[c.valid_from_column] = (
                     "When the row's current values took effect (the snapshot "
                     "they first appeared in, or for a deleted key, the snapshot "
-                    "it disappeared from)."
+                    "or key sweep it disappeared from)."
                 )
                 descriptions[c.is_deleted_column] = (
                     "TRUE when the key has been deleted at source; the row keeps "
@@ -447,6 +462,17 @@ class HistorizeRunner:
         """
         self.config.validate()
         self._validate_destination_capabilities()
+        unresolved = [
+            source.pipeline
+            for source in self.config.deletion_key_specs
+            if source.pipeline not in self.deletion_key_tables
+        ]
+        if unresolved:
+            raise ValueError(
+                f"historize.deletion_keys names pipeline(s) {unresolved} that "
+                "are not enabled pipelines of this project. Use the pipeline "
+                "name 'saga list' shows."
+            )
 
     def _record_failure(self, started_at: datetime, error: Exception) -> None:
         """Write a ``status='failed'`` log entry so the failure shows in reports.
@@ -503,12 +529,16 @@ class HistorizeRunner:
         # Init phase: fetch state (creates log table on first access if needed)
         t = time.time()
         self._ensure_target_schema()
-        state = self.state_manager.get_pipeline_state(self.pipeline_name)
+        state = self.state_manager.get_pipeline_state(
+            self.pipeline_name, with_key_sweeps=bool(self.config.deletion_key_specs)
+        )
 
         self._check_config_changes(state)
 
         if self.config.is_insert_only:
             return self._execute_insert_only(state, started_at, t)
+
+        self._load_consumed_key_sweeps(state)
 
         is_partial = self.partial_refresh or self.historize_from is not None
 
@@ -538,17 +568,8 @@ class HistorizeRunner:
             new_snapshots = discovery.snapshots
 
             if not new_snapshots:
-                timings["init"] = time.time() - t
-                self.logger.info(
-                    f"No new snapshots to historize for {self.pipeline_name}"
-                )
-                return {
-                    "mode": "incremental",
-                    "snapshots_processed": 0,
-                    "new_or_changed_rows": 0,
-                    "deleted_rows": 0,
-                    "timings": timings,
-                }
+                stats = self._run_without_new_snapshots(state, started_at, t)
+                return stats
 
         # Runs before mode selection, so a full refresh refuses *before*
         # clear_log_entries + CREATE OR REPLACE destroy the existing history.
@@ -577,6 +598,7 @@ class HistorizeRunner:
         timings["setup"] = time.time() - t
 
         t = time.time()
+        self._hold_log_entry = bool(self.config.deletion_key_specs)
         if self.config.is_scd1:
             stats = self._run_scd1(
                 value_columns, started_at, needs_full, is_partial, new_snapshots
@@ -589,10 +611,422 @@ class HistorizeRunner:
             stats = self._run_incremental(
                 value_columns, started_at, new_snapshots, baseline_snapshot
             )
+        rebuilt_from = self._rebuilt_from(stats, needs_full, is_partial)
+        if self.config.deletion_key_specs:
+            self._apply_key_sweeps_after(stats, rebuilt_from, value_columns, started_at)
         timings["execute"] = time.time() - t
 
         stats["timings"] = timings
         return stats
+
+    def _rebuilt_from(
+        self, stats: Dict[str, Any], needs_full: bool, is_partial: bool
+    ) -> Optional[str]:
+        """Where the run rebuilt history from: ``""`` for all of it, None for none.
+
+        Key sweeps from there on are applied again. A partial refresh that
+        found no snapshots still names its boundary, which is how a sweep the
+        guard rejected is applied on request.
+        """
+        rebuilt_from = stats.pop("rebuilt_from", None)
+        if needs_full:
+            return ""
+        if rebuilt_from is None and is_partial:
+            return self.historize_from
+        return rebuilt_from
+
+    def _load_consumed_key_sweeps(
+        self, state: "HistorizeStateManager.PipelineState"
+    ) -> None:
+        """Read which key sweeps earlier runs applied; none before a rebuild."""
+        if (
+            self.config.deletion_key_specs
+            and state.has_successful_run
+            and not self.full_refresh
+        ):
+            self._consumed_key_sweeps = dict(state.key_sweeps)
+
+    def _run_without_new_snapshots(
+        self,
+        state: "HistorizeStateManager.PipelineState",
+        started_at: datetime,
+        init_start: float,
+    ) -> Dict[str, Any]:
+        """Finish a run whose source holds nothing new: apply key sweeps, if any."""
+        pending = self._pending_key_sweeps(rebuilt_from=None)
+        timings = {"init": time.time() - init_start}
+        if pending:
+            t = time.time()
+            stats = self._run_key_sweeps_only(state, pending, started_at)
+            timings["execute"] = time.time() - t
+        else:
+            self.logger.info(f"No new snapshots to historize for {self.pipeline_name}")
+            stats = self._empty_stats("incremental")
+        stats["timings"] = timings
+        return stats
+
+    def _key_table_id(self, pipeline: str) -> str:
+        schema, table = self.deletion_key_tables[pipeline]
+        return self.destination.get_full_table_id(schema, table)
+
+    def _pending_key_sweeps(self, rebuilt_from: Optional[str]) -> List[KeySweepBatch]:
+        """The sweeps this run applies, per ``deletion_keys`` entry that has any.
+
+        A sweep is pending when it is newer than the last one applied for its
+        entry, or stamped at or after ``rebuilt_from``: the point the run
+        rebuilt the target's history from, which removed what those sweeps
+        had written. ``""`` rebuilds from the beginning.
+        """
+        batches = []
+        discovered = self._discover_key_sweeps(rebuilt_from)
+        for source in self.config.deletion_key_specs:
+            sweeps = discovered.get(source.pipeline)
+            if not sweeps:
+                continue
+            batches.append(
+                KeySweepBatch(
+                    key_table_id=self._key_table_id(source.pipeline),
+                    sweeps=tuple(sweeps),
+                    scope_column=source.scope_column,
+                    previous_sweep=self._previous_key_sweep(
+                        source.pipeline, sweeps[0], rebuilt_from
+                    ),
+                )
+            )
+        return batches
+
+    def _previous_key_sweep(
+        self, pipeline: str, first_pending: str, rebuilt_from: Optional[str]
+    ) -> Optional[str]:
+        """The newest sweep before the pending ones, or None when there is none.
+
+        Normally the last sweep applied. When sweeps already applied are
+        pending again (history was rebuilt from before them), it is read from
+        the key table, so a sweep judges the same rows as when first applied.
+        """
+        consumed = self._consumed_key_sweeps.get(pipeline)
+        if not consumed or rebuilt_from == "":
+            return None
+        if consumed < first_pending:
+            return consumed
+        stamp = self.destination.quote_identifier(KEY_SWEEP_STAMP_COLUMN)
+        safe = self.destination.escape_string_literal(first_pending)
+        cast = self.destination.cast_to_string(f"MAX({stamp})")
+        rows = list(
+            self.destination.execute_sql(
+                f"SELECT {cast} AS sweep FROM {self._key_table_id(pipeline)} "
+                f"WHERE {stamp} < TIMESTAMP '{safe}'",
+                self.schema,
+            )
+        )
+        return rows[0].sweep if rows else None
+
+    def _key_sweeps_sql(self, pipeline: str, rebuilt_from: Optional[str]) -> str:
+        """SELECT of one key table's pending sweeps: ``(sweep_at, sweep)`` rows."""
+        stamp = self.destination.quote_identifier(KEY_SWEEP_STAMP_COLUMN)
+        consumed = self._consumed_key_sweeps.get(pipeline)
+        bounds = []
+        if consumed and rebuilt_from != "":
+            safe = self.destination.escape_string_literal(consumed)
+            bounds.append(f"{stamp} > TIMESTAMP '{safe}'")
+            if rebuilt_from:
+                safe = self.destination.escape_string_literal(rebuilt_from)
+                bounds.append(f"{stamp} >= TIMESTAMP '{safe}'")
+        where = f" WHERE {' OR '.join(bounds)}" if bounds else ""
+        cast = self.destination.cast_to_string(stamp)
+        return (
+            f"SELECT {stamp} AS sweep_at, {cast} AS sweep "
+            f"FROM {self._key_table_id(pipeline)}{where} GROUP BY {stamp}"
+        )
+
+    def _discover_key_sweeps(self, rebuilt_from: Optional[str]) -> Dict[str, List[str]]:
+        """Stamps of the pending sweeps per ``deletion_keys`` pipeline, oldest first.
+
+        One query over every key table. When it fails, each table is read on
+        its own, so the one that is missing or lacks a column is named and the
+        others still count.
+        """
+        pipelines = [source.pipeline for source in self.config.deletion_key_specs]
+        if len(pipelines) > 1:
+            union = " UNION ALL ".join(
+                f"SELECT {index} AS source_index, sweep_at, sweep "
+                f"FROM ({self._key_sweeps_sql(pipeline, rebuilt_from)}) AS s{index}"
+                for index, pipeline in enumerate(pipelines)
+            )
+            try:
+                rows = list(
+                    self.destination.execute_sql(
+                        f"{union} ORDER BY source_index, sweep_at", self.schema
+                    )
+                )
+            except Exception as exc:
+                self.logger.debug(f"Reading the key tables one by one: {exc}")
+            else:
+                found: Dict[str, List[str]] = {}
+                for row in rows:
+                    if row.sweep is not None:
+                        found.setdefault(pipelines[int(row.source_index)], []).append(
+                            row.sweep
+                        )
+                return found
+        return {
+            pipeline: self._discover_key_table_sweeps(pipeline, rebuilt_from)
+            for pipeline in pipelines
+        }
+
+    def _discover_key_table_sweeps(
+        self, pipeline: str, rebuilt_from: Optional[str]
+    ) -> List[str]:
+        """Stamps of the pending sweeps in one key table, oldest first."""
+        sql = f"{self._key_sweeps_sql(pipeline, rebuilt_from)} ORDER BY sweep_at"
+        try:
+            rows = list(self.destination.execute_sql(sql, self.schema))
+        except Exception:
+            schema, table = self.deletion_key_tables[pipeline]
+            if self._key_table_columns(pipeline) == set():
+                self.logger.info(
+                    f"No key sweeps for {self.pipeline_name} yet: the table of "
+                    f"'{pipeline}' ({schema}.{table}) does not exist."
+                )
+                return []
+            self._explain_unreadable_key_table(pipeline)
+            raise
+        return [row.sweep for row in rows if row.sweep is not None]
+
+    def _key_table_columns(self, pipeline: str) -> Optional[set]:
+        """Lower-cased column names of a key table: empty when it doesn't exist.
+
+        None when the catalog can't be read, which says nothing either way.
+        """
+        schema, table = self.deletion_key_tables[pipeline]
+        try:
+            listed = self.destination.list_table_columns(schema, table)
+        except Exception as exc:
+            self.logger.debug(f"Could not read the columns of {schema}.{table}: {exc}")
+            return None
+        return {name.lower() for name, _ in listed}
+
+    def _explain_unreadable_key_table(self, pipeline: str) -> None:
+        """Raise a ``ValueError`` naming the columns a key table lacks, when it does.
+
+        Called when reading the sweeps failed; returns when the table has
+        every column a sweep needs, leaving the original error to the caller.
+        """
+        schema, table = self.deletion_key_tables[pipeline]
+        columns = self._key_table_columns(pipeline)
+        if not columns:
+            return
+        needed = [KEY_SWEEP_STAMP_COLUMN, *self.config.primary_key]
+        needed += [
+            source.scope_column
+            for source in self.config.deletion_key_specs
+            if source.pipeline == pipeline and source.scope_column
+        ]
+        missing = [column for column in needed if column.lower() not in columns]
+        if missing:
+            raise ValueError(
+                f"historize.deletion_keys: the table of pipeline '{pipeline}' "
+                f"({schema}.{table}) lacks column(s) {missing}. A key table "
+                f"carries {KEY_SWEEP_STAMP_COLUMN}, this pipeline's primary_key "
+                "and the scope column."
+            )
+
+    def _guard_key_sweeps(
+        self, batches: List[KeySweepBatch], delivered_until: str
+    ) -> List[KeySweepBatch]:
+        """Drop the sweeps that would delete more than ``max_deleted_fraction``.
+
+        Returns the batches left to apply, split around each dropped sweep.
+        A dropped sweep is recorded as applied, so the next sweep is judged
+        on its own, and is reported through :meth:`_raise_rejected_key_sweeps`
+        once the others have been applied.
+        """
+        limits = {
+            self._key_table_id(source.pipeline): source
+            for source in self.config.deletion_key_specs
+            if source.max_deleted_fraction is not None
+        }
+        self._rejected_key_sweeps = []
+        if not any(batch.key_table_id in limits for batch in batches):
+            return batches
+        rows = self.destination.execute_sql(
+            self.sql_builder.build_key_sweep_guard_sql(batches, delivered_until),
+            self.schema,
+        )
+        owner = {
+            sweep: index
+            for index, batch in enumerate(batches)
+            for sweep in batch.sweeps
+        }
+        rejected: Dict[int, set] = {}
+        for row in rows or []:
+            index = owner.get(row.sweep)
+            source = (
+                limits.get(batches[index].key_table_id) if index is not None else None
+            )
+            judged, missing = int(row.judged_rows or 0), int(row.missing_rows or 0)
+            if source is None or not judged:
+                continue
+            if missing / judged > source.max_deleted_fraction:
+                rejected.setdefault(index, set()).add(row.sweep)
+                self._rejected_key_sweeps.append(
+                    f"the sweep of '{source.pipeline}' at {row.sweep} would "
+                    f"delete {missing:,} of the {judged:,} keys it judges "
+                    f"({missing / judged:.0%}, max_deleted_fraction "
+                    f"{source.max_deleted_fraction:.0%})"
+                )
+        kept: List[KeySweepBatch] = []
+        for index, batch in enumerate(batches):
+            run: List[str] = []
+            previous = batch.previous_sweep
+            for sweep in batch.sweeps:
+                if sweep in rejected.get(index, ()):
+                    if run:
+                        kept.append(self._key_sweep_run(batch, run, previous))
+                        previous, run = run[-1], []
+                    continue
+                run.append(sweep)
+            if run:
+                kept.append(self._key_sweep_run(batch, run, previous))
+        return kept
+
+    @staticmethod
+    def _key_sweep_run(
+        batch: KeySweepBatch, sweeps: List[str], previous: Optional[str]
+    ) -> KeySweepBatch:
+        return KeySweepBatch(
+            key_table_id=batch.key_table_id,
+            sweeps=tuple(sweeps),
+            scope_column=batch.scope_column,
+            previous_sweep=previous,
+        )
+
+    def _apply_key_sweeps(
+        self,
+        batches: List[KeySweepBatch],
+        value_columns: List[str],
+        delivered_until: str,
+    ) -> Tuple[int, int]:
+        """Apply the pending sweeps; return ``(reopened, deleted)`` rows written.
+
+        ``delivered_until`` is the watermark the source is historized to: its
+        deliveries up to there count as presences of a key. Records the newest
+        sweep of each entry as applied, whether it was applied or rejected by
+        the guard.
+        """
+        reopened = deleted = 0
+        try:
+            kept = self._guard_key_sweeps(batches, delivered_until)
+            if kept:
+                sweep_count = sum(len(batch.sweeps) for batch in kept)
+                self.logger.info(
+                    f"Applying {sweep_count} key sweep(s) to {self._target_display}"
+                )
+                reopened, deleted = self._script_counts(
+                    self.destination.execute_sql(
+                        self.sql_builder.build_key_sweep_sql(
+                            value_columns, kept, delivered_until
+                        ),
+                        self.schema,
+                    )
+                )
+        except Exception:
+            for source in self.config.deletion_key_specs:
+                self._explain_unreadable_key_table(source.pipeline)
+            raise
+        by_table = {
+            self._key_table_id(source.pipeline): source.pipeline
+            for source in self.config.deletion_key_specs
+        }
+        for batch in batches:
+            pipeline = by_table[batch.key_table_id]
+            newest = max(batch.sweeps[-1], self._consumed_key_sweeps.get(pipeline, ""))
+            self._consumed_key_sweeps[pipeline] = newest
+        return reopened, deleted
+
+    def _raise_rejected_key_sweeps(self) -> None:
+        """Fail the run when the guard rejected a sweep, after the rest was applied."""
+        if not self._rejected_key_sweeps:
+            return
+        raise ValueError(
+            f"{self.pipeline_name}: "
+            + "; ".join(self._rejected_key_sweeps)
+            + ". Not applied. If "
+            "the deletions are real, raise max_deleted_fraction and apply the "
+            "sweep with --historize-from <its timestamp>."
+        )
+
+    def _run_key_sweeps_only(
+        self,
+        state: "HistorizeStateManager.PipelineState",
+        pending: List[KeySweepBatch],
+        started_at: datetime,
+    ) -> Dict[str, Any]:
+        """Apply new key sweeps on a run with no new snapshots of the source."""
+        value_columns = self._prepare_existing_target(
+            False, self._discover_value_columns()
+        )
+        reopened, deleted = self._apply_key_sweeps(
+            pending, value_columns, state.last_snapshot_value
+        )
+        self._log_completed_run(
+            state.last_snapshot_value,
+            reopened,
+            deleted,
+            started_at,
+            is_full_reprocess=False,
+        )
+        self._raise_rejected_key_sweeps()
+        return {
+            "mode": "incremental",
+            "snapshots_processed": 0,
+            "new_or_changed_rows": reopened,
+            "deleted_rows": deleted,
+        }
+
+    def _apply_key_sweeps_after(
+        self,
+        stats: Dict[str, Any],
+        rebuilt_from: Optional[str],
+        value_columns: List[str],
+        started_at: datetime,
+    ) -> None:
+        """Apply key sweeps once the run has written the source's own history.
+
+        The run's log entry was held back (see :meth:`_log_completed_run`) and
+        is written here, with the sweeps applied: the run rebuilt history from
+        ``rebuilt_from``, which removed what later sweeps had written, so the
+        watermark must not advance before they are back. A run that fails in
+        between logs nothing and is redone.
+        """
+        held, self._held_log_entry = self._held_log_entry, None
+        self._hold_log_entry = False
+        pending = self._pending_key_sweeps(rebuilt_from)
+        # A run that logged nothing (a partial refresh with no snapshots in
+        # its window) applies sweeps against the stored watermark.
+        watermark = held.snapshot_value if held else None
+        if pending and watermark is None:
+            watermark = self.state_manager.get_pipeline_state(
+                self.pipeline_name
+            ).last_snapshot_value
+        if not pending or watermark is None:
+            if held:
+                self.state_manager.write_log_entry(held)
+            return
+        reopened, deleted = self._apply_key_sweeps(pending, value_columns, watermark)
+        if held:
+            held.new_or_changed_rows += reopened
+            held.deleted_rows += deleted
+            held.key_sweeps = json.dumps(self._consumed_key_sweeps, sort_keys=True)
+            held.finished_at = datetime.now(timezone.utc)
+            self.state_manager.write_log_entry(held)
+        else:
+            self._log_completed_run(
+                watermark, reopened, deleted, started_at, is_full_reprocess=False
+            )
+        stats["new_or_changed_rows"] += reopened
+        stats["deleted_rows"] += deleted
+        self._raise_rejected_key_sweeps()
 
     def _guard_null_primary_keys(self, discovery: Optional[SnapshotDiscovery]) -> None:
         """Refuse to historize source rows whose primary key contains NULL.
@@ -1410,6 +1844,12 @@ class HistorizeRunner:
                 "deliveries have no deletions, so the rebuilt history has no "
                 "deletion markers)"
             )
+        if "is_deleted_output" in changes.blocking:
+            lines.append(
+                f"  (is_deleted_output: whether the table has the "
+                f"{self.config.is_deleted_column} column, which track_deletions "
+                "and deletion_keys add to an scd1 table)"
+            )
         diff = "\n".join(lines)
         rebuild_cmd = f"Run '{self._rebuild_command}' to rebuild."
         is_partial = self.partial_refresh or self.historize_from is not None
@@ -1951,6 +2391,8 @@ class HistorizeRunner:
             "snapshots_processed": len(new_snapshots),
             "new_or_changed_rows": new_or_changed,
             "deleted_rows": deleted,
+            # The rollback prefix removed everything dated from here on.
+            "rebuilt_from": new_snapshots[0],
         }
 
     def _run_scd1(
@@ -2402,24 +2844,31 @@ class HistorizeRunner:
         """Record a completed run; ``snapshot_value`` becomes the watermark.
 
         ``finished_at`` defaults to now; callers that finish writing before
-        their stats queries pass the earlier time.
+        their stats queries pass the earlier time. With ``deletion_keys`` the
+        entry of the run's own step is held until its key sweeps are applied
+        (see :meth:`_apply_key_sweeps_after`).
         """
-        self.state_manager.write_log_entry(
-            HistorizeLogEntry(
-                pipeline_name=self.pipeline_name,
-                source_table=self.source_table_id,
-                target_table=self.target_table_id,
-                snapshot_value=snapshot_value,
-                new_or_changed_rows=new_or_changed,
-                deleted_rows=deleted,
-                config_fingerprint=self.state_manager.compute_fingerprint(self.config),
-                is_full_reprocess=is_full_reprocess,
-                started_at=started_at,
-                finished_at=finished_at or datetime.now(timezone.utc),
-                status="completed",
-                source_columns=self._recorded_source_columns(),
-            )
+        entry = HistorizeLogEntry(
+            pipeline_name=self.pipeline_name,
+            source_table=self.source_table_id,
+            target_table=self.target_table_id,
+            snapshot_value=snapshot_value,
+            new_or_changed_rows=new_or_changed,
+            deleted_rows=deleted,
+            config_fingerprint=self.state_manager.compute_fingerprint(self.config),
+            is_full_reprocess=is_full_reprocess,
+            started_at=started_at,
+            finished_at=finished_at or datetime.now(timezone.utc),
+            status="completed",
+            source_columns=self._recorded_source_columns(),
+            key_sweeps=json.dumps(self._consumed_key_sweeps, sort_keys=True)
+            if self.config.deletion_key_specs
+            else None,
         )
+        if self._hold_log_entry:
+            self._held_log_entry = entry
+            return
+        self.state_manager.write_log_entry(entry)
 
     def _run_partial_refresh(
         self,
@@ -2602,6 +3051,7 @@ class HistorizeRunner:
                 "snapshots_processed": len(snapshots_to_reprocess),
                 "new_or_changed_rows": new_or_changed,
                 "deleted_rows": deleted,
+                "rebuilt_from": effective_from_date,
             }
 
         except Exception:
