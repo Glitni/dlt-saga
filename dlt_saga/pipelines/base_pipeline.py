@@ -76,6 +76,7 @@ def build_target_config(config: Dict[str, Any]) -> TargetConfig:
         write_disposition=resolve_write_disposition(config),
         replace_strategy=config.get("replace_strategy"),
         min_rows=config.get("min_rows"),
+        schema_contract=config.get("schema_contract"),
         # Merge configuration
         merge_key=config.get("merge_key"),
         merge_strategy=config.get("merge_strategy"),
@@ -984,12 +985,12 @@ class BasePipeline:
             return all_load_info
 
         except Exception as e:
-            from dlt_saga.pipelines.row_guard import MinRowsNotMetError
+            from dlt_saga.pipelines.load_abort import LoadAbandonedError
 
-            # A tripped row guard is an expected outcome with a self-explanatory
+            # An abandoned load is an expected outcome with a self-explanatory
             # message; it is still a real run failure (recorded as one), just not
             # one a traceback helps with.
-            if not isinstance(e, (ValueError, MinRowsNotMetError)):
+            if not isinstance(e, (ValueError, LoadAbandonedError)):
                 logger.error(f"Pipeline execution failed: {str(e)}", exc_info=True)
             raise
 

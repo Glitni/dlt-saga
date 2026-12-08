@@ -188,6 +188,72 @@ def _validate_source_config(config: PipelineConfig, result: ValidationResult):
         result.errors.append(f"Source config error: {e}")
 
 
+def _validate_schema_contract(config: PipelineConfig, result: ValidationResult):
+    """Check ``schema_contract`` and that the pipeline enforces it."""
+    from dlt_saga.pipelines import schema_contract
+
+    contract = config.config_dict.get("schema_contract")
+    try:
+        schema_contract.validate_schema_contract(contract)
+    except ValueError as e:
+        result.errors.append(str(e))
+        return
+
+    reason = _no_contract_reason(config)
+    if reason:
+        # An inherited contract is right for the pipelines around this one, so
+        # only one written in this pipeline's own file is a mistake to report.
+        warning = schema_contract.unenforced_warning(contract, reason)
+        if warning and _own_file_sets(config, "schema_contract"):
+            result.warnings.append(warning)
+        return
+
+    for entity, mode in schema_contract.contract_modes(contract).items():
+        if mode in schema_contract.DISCARD_MODES:
+            result.warnings.append(
+                f"schema_contract.{entity}: {mode} drops data that does not fit "
+                "the schema without failing the run, and saga does not report "
+                "what was dropped."
+            )
+
+
+def _own_file_sets(config: PipelineConfig, key: str) -> bool:
+    """Whether the pipeline's own config file sets *key*, rather than inheriting it."""
+    from dlt_saga.utility.yaml_io import load_yaml
+
+    path = config.config_dict.get("config_path")
+    if not path or not os.path.exists(path):
+        return False
+    try:
+        return key in (load_yaml(path) or {})
+    except Exception:
+        return False
+
+
+def _no_contract_reason(config: PipelineConfig) -> Optional[str]:
+    """Why this pipeline ignores a schema contract, if it does."""
+    from dlt_saga.pipelines import schema_contract
+    from dlt_saga.pipelines.registry import get_pipeline_class
+
+    if is_historize_only(config.config_dict):
+        return schema_contract.HISTORIZE_ONLY_REASON
+    try:
+        pipeline_cls = get_pipeline_class(
+            pipeline_group=config.pipeline_group,
+            config_path=config.identifier,
+            adapter=config.adapter,
+        )
+    except ImportError:
+        # Already reported by _validate_adapter
+        return None
+
+    from dlt_saga.pipelines.native_load.pipeline import NativeLoadPipeline
+
+    if issubclass(pipeline_cls, NativeLoadPipeline):
+        return schema_contract.NATIVE_LOAD_REASON
+    return None
+
+
 def _validate_historize_only_config(config: PipelineConfig, result: ValidationResult):
     """Check the source keys of a historize-only pipeline."""
     try:
@@ -352,6 +418,7 @@ def validate_pipeline_config(config: PipelineConfig) -> ValidationResult:
     else:
         _validate_adapter(config, result)
         _validate_source_config(config, result)
+    _validate_schema_contract(config, result)
     _validate_historize_config(config, result)
     _validate_notifications(config, result)
 

@@ -362,19 +362,26 @@ class Destination(ABC):
             LoadInfo from the run
 
         A terminal failure while the load is being set up aborts the pending
-        package — see :mod:`dlt_saga.pipelines.load_abort`.
+        package — see :mod:`dlt_saga.pipelines.load_abort`. A load refused by
+        the table's schema contract is discarded — see
+        :mod:`dlt_saga.pipelines.schema_contract`.
 
         Raises:
             MinRowsNotMetError: If *guard* is set and the load is too small.
+            SchemaContractError: If the load violates the schema contract.
         """
+        from dlt_saga.pipelines import schema_contract
         from dlt_saga.pipelines.load_abort import abort_after_terminal_load_failure
 
+        schema = schema_contract.prepare_run(pipeline, data)
+        extract_args = {} if schema is None else {"schema": schema}
         try:
             if guard is None:
-                return pipeline.run(data)
-            return guard.run(pipeline, data)
+                return pipeline.run(data, **extract_args)
+            return guard.run(pipeline, data, **extract_args)
         except Exception as exc:
             abort_after_terminal_load_failure(pipeline, exc)
+            schema_contract.raise_on_violation(pipeline, exc)
             raise
 
     def sync_table_options(self, dataset: str, table: str) -> None:

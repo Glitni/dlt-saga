@@ -1290,13 +1290,13 @@ class Session:
                 # developer feedback, not recorded as a run outcome. Anything raised
                 # by the run itself is a run failure and is recorded, ValueError
                 # included (an API error, undecodable data, a source-state check).
-                from dlt_saga.pipelines.row_guard import MinRowsNotMetError
+                from dlt_saga.pipelines.load_abort import LoadAbandonedError
 
                 config_error = isinstance(e, PipelineConfigError)
-                # A ValueError's message is written to be actionable, and a tripped
-                # row guard's says what happened and what to check — a traceback
-                # would only add noise.
-                expected_failure = isinstance(e, (ValueError, MinRowsNotMetError))
+                # A ValueError's message is written to be actionable, and an
+                # abandoned load's says what happened and what to check — a
+                # traceback would only add noise.
+                expected_failure = isinstance(e, (ValueError, LoadAbandonedError))
                 # Failure display is single-sourced through the CLI end-of-run summary
                 # (_exit_if_failures), which lists every failure on stderr. The inline
                 # log here exists for the *traceback* on a genuine failure; anything

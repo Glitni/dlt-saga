@@ -41,16 +41,13 @@ import logging
 from dataclasses import dataclass
 from typing import Any, Dict, Optional
 
+from dlt_saga.pipelines.load_abort import LoadAbandonedError, discard_pending_packages
+
 logger = logging.getLogger(__name__)
 
 
-class MinRowsNotMetError(RuntimeError):
-    """Raised when a load carries fewer rows than the configured ``min_rows``.
-
-    A genuine run failure, recorded as one so it reaches ``saga report`` and
-    ``--select "state:failed"``. The callers that print tracebacks special-case
-    it, since the message is self-explanatory.
-    """
+class MinRowsNotMetError(LoadAbandonedError):
+    """Raised when a load carries fewer rows than the configured ``min_rows``."""
 
 
 def resolve_guarded_row_count(
@@ -121,7 +118,7 @@ class RowGuard:
     # can tell the operator the next run would otherwise load it.
     _drop_failed: bool = False
 
-    def run(self, pipeline: Any, data: Any) -> Any:
+    def run(self, pipeline: Any, data: Any, **extract_args: Any) -> Any:
         """Run *pipeline* over *data*, enforcing the threshold before loading.
 
         Splits dlt's ``run()`` into its extract → normalize → load phases so the
@@ -133,6 +130,7 @@ class RowGuard:
         Args:
             pipeline: dlt Pipeline instance.
             data: Resource or source to load.
+            **extract_args: Passed on to ``pipeline.extract()``.
 
         Returns:
             LoadInfo from ``pipeline.load()``.
@@ -141,7 +139,7 @@ class RowGuard:
             MinRowsNotMetError: If the load carries fewer than ``min_rows`` rows.
         """
         preexisting = _pending_packages(pipeline)
-        pipeline.extract(data)
+        pipeline.extract(data, **extract_args)
         normalize_info = pipeline.normalize()
         row_count = resolve_guarded_row_count(
             getattr(normalize_info, "row_counts", None), self.table_name
@@ -185,20 +183,11 @@ class RowGuard:
                 len(preexisting),
                 ", ".join(sorted(preexisting)),
             )
-        try:
-            pipeline.abort_packages()
-        except Exception as exc:
-            # The package is still on disk and the next run will load it, which
-            # is exactly the damage this guard exists to prevent. Say so loudly;
-            # the raised error carries the same warning for the run summary.
-            logger.error(
-                "Could not drop the rejected load package for %s: %s. The next "
-                "run will load it unless it is cleared manually "
-                "(`saga destroy` or deleting the pipeline working directory).",
-                self.pipeline_name or self.table_name,
-                exc,
-            )
-            self._drop_failed = True
+        # A package left on disk is loaded by the next run, which is exactly the
+        # damage this guard exists to prevent; the raised error says so too.
+        self._drop_failed = not discard_pending_packages(
+            pipeline, self.pipeline_name or self.table_name or "pipeline"
+        )
 
     def _message(self, row_count: int) -> str:
         """Build the user-facing abort message."""
