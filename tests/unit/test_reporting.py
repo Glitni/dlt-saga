@@ -79,3 +79,63 @@ class TestSummarizeLoadInfo:
         # 100 orders rows; _dlt_loads excluded.
         assert "100 rows" in line
         assert "(1 table)" in line
+
+    def test_empty_list_returns_empty_string(self):
+        assert summarize_load_info([]) == ""
+
+
+@pytest.mark.unit
+class TestSummarizeMultipleLoads:
+    """A run loading several batches or resources returns one load_info per load."""
+
+    def _batches(self):
+        return [
+            _load_info(
+                row_counts={"orders": 100, "_dlt_loads": 1},
+                total_pipeline_duration=60.0,
+                actual_extract_duration=1.0,
+                actual_normalize_duration=0.5,
+                actual_load_duration=15.0,
+                finalize_duration=5.0,
+            ),
+            _load_info(
+                row_counts={"orders": 50, "_dlt_loads": 1},
+                total_pipeline_duration=60.0,
+                actual_extract_duration=2.0,
+                actual_normalize_duration=0.5,
+                actual_load_duration=17.0,
+                finalize_duration=5.0,
+            ),
+        ]
+
+    def test_one_line_per_run(self):
+        summary = summarize_load_info(self._batches())
+        assert len([line for line in summary.splitlines() if "total" in line]) == 1
+
+    def test_rows_summed_per_table(self):
+        summary = summarize_load_info(self._batches())
+        assert "150 rows (1 table, 2 loads)" in summary
+        assert "  - orders: 150 rows" in summary
+
+    def test_phases_summed_across_loads(self):
+        phases = _parse_phases(summarize_load_info(self._batches()))
+        assert phases["extract"] == pytest.approx(3.0)
+        assert phases["normalize"] == pytest.approx(1.0)
+        assert phases["load"] == pytest.approx(32.0)
+        assert phases["finalize"] == pytest.approx(5.0)
+        # 60 - (3 + 1 + 32 + 5): the other loads' time is not counted as setup.
+        assert phases["setup"] == pytest.approx(19.0)
+
+    def test_run_level_fallback_counted_once(self):
+        batches = [
+            _load_info(
+                actual_extract_duration=None,
+                actual_load_duration=None,
+                extraction_duration=4.0,
+                load_duration=30.0,
+            )
+            for _ in range(2)
+        ]
+        phases = _parse_phases(summarize_load_info(batches))
+        assert phases["extract"] == pytest.approx(4.0)
+        assert phases["load"] == pytest.approx(30.0)
