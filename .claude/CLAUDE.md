@@ -128,7 +128,7 @@ A plan row's `config_json` holds the config's JSON text as a JSON *string* (`enc
 
 **Granular Timing Tracking**
 - Tracks: setup (constructor + destination/dlt orchestration overhead), extraction, normalize, load, finalization phases
-- Reports timing in format: `68.3s total (setup: 15.2s, extract: 25.7s, normalize: 10.2s, load: 32.4s, finalize: 10.0s)`. `extract`/`normalize`/`load` are dlt trace phase timings (subsets of wall-clock); `setup` is the reconciling remainder (constructor + destination client auth, dataset creation, dlt state sync, staging) so the breakdown sums to total.
+- Reports timing in format: `68.3s total (setup: 15.2s, extract: 25.7s, normalize: 10.2s, load: 32.4s, finalize: 10.0s)`. `extract`/`normalize`/`load` are dlt trace phase timings (subsets of wall-clock); `setup` is the reconciling remainder (constructor + destination client auth, dataset creation, dlt state sync, staging) so the breakdown sums to total. A run with several loads (resources, `load_batch_days` batches) is one line (`summarize_load_info`): rows summed per table, trace phases summed across loads, since the total and finalize are run-level and stamped on every load
 
 ## Currently Implemented
 
