@@ -68,6 +68,7 @@ Other ways to avoid repeating yourself: [`dev:` override blocks](#dev-overrides)
 | `nullable_key_columns` | string/list | — | `primary_key` column(s) that may be NULL, for a composite key with a legitimately absent part. Kept nullable at ingest and compared null-safe by historize — see [Composite keys with a NULL part](Historize#composite-keys-with-a-null-part) |
 | `min_rows` | int | — | Minimum rows a load must carry. Checked before anything is written; a short load is abandoned with the target left intact and the run failed. Guards `replace` against emptying the table and scd2 against retiring keys that failed to arrive — see [Guarding against short loads](#guarding-against-short-loads-min_rows) |
 | `schema_contract` | string/map | — | What a load may change in the table's schema: `evolve` (default), `freeze`, `discard_row` or `discard_value`, for everything or per `tables` / `columns` / `data_type`. See [Freezing the schema](#freezing-the-schema-schema_contract) |
+| `failed_pending_packages` | string | `discard_if_safe` | What to do with a load package an earlier run left pending when loading it again fails: `discard_if_safe`, `fail` or `discard`. See [Load packages left pending](#load-packages-left-pending-failed_pending_packages) |
 | `partition_column` | string | — | BigQuery partition column |
 | `cluster_columns` | list | — | BigQuery cluster columns (max 4) |
 | `partition_expiration_days` | int | inherited from profile | BigQuery only. Sets `time_partitioning.expiration_ms` on the created table. Honored on first `CREATE TABLE` for both dlt-managed pipelines and `native_load`, and reconciled on every subsequent run — changing or unsetting the value emits `ALTER TABLE ... SET OPTIONS(partition_expiration_days = ...)` against the existing table. Pipeline-level value overrides the profile default. Has no effect on Iceberg tables. |
@@ -339,6 +340,20 @@ Because the run fails, whatever already alerts you to failed pipelines (`on_pipe
 - Duplicate primary keys in a batch make the count overstate the surviving rows (four rows across two keys leave two open after an scd2 merge), so the guard errs permissive and never trips on a batch that would have been large enough.
 - `append` and the non-scd2 merge strategies accept `min_rows` too, where it simply means "rows in this load". They have no silent-destruction problem, so it is a data-quality assertion there rather than a safety net.
 - [`native_load`](Native-Load) supports `min_rows` too, but enforces it differently: it bypasses dlt entirely, so instead of checking a staged load it counts the source files before writing. See [Guarding a native_load](Native-Load#guarding-against-short-loads-min_rows) for the cost and the destination support.
+
+### Load packages left pending (`failed_pending_packages`)
+
+A run interrupted between extracting and loading, or a load that failed with an error dlt treats as retryable, leaves a load package behind. The next run loads it before extracting anything. When that load fails again, `failed_pending_packages` decides what happens to the package:
+
+```yaml
+failed_pending_packages: discard_if_safe   # discard_if_safe (default) | fail | discard
+```
+
+- `discard_if_safe` discards it and the run extracts as usual, unless part of the package is already in an `append` table. Those rows would stay behind with nothing to tell them apart, so the run fails instead and names the table. A `merge` table is untouched until the end of a load, and a `replace` table is rewritten by the run itself, so neither keeps part of a discarded package.
+- `fail` never discards: the pipeline fails without extracting until the cause is fixed or the run is started with `--discard-failed-pending`.
+- `discard` always discards, with a warning naming any `append` table that keeps part of the package.
+
+A discarded package is extracted again by the run. `native_load` and historize-only pipelines don't load through dlt and ignore the key. `--discard-failed-pending` on `saga ingest` / `saga run` sets `discard` for one run; see [CLI Reference → Load packages left pending](CLI-Reference#load-packages-left-pending).
 
 ### Freezing the schema (`schema_contract`)
 

@@ -25,6 +25,7 @@ class ExecutionContext:
         dry_run: bool = False,
         start_value_override: Optional[str] = None,
         end_value_override: Optional[str] = None,
+        discard_failed_pending: bool = False,
     ):
         """Initialize execution context.
 
@@ -38,6 +39,8 @@ class ExecutionContext:
                 so the operator sees what *would* change.
             start_value_override: Override start value for incremental loading (backfill)
             end_value_override: Override end value for incremental loading (backfill)
+            discard_failed_pending: Apply ``failed_pending_packages: discard``
+                to every pipeline (``--discard-failed-pending``)
         """
         self.profile_target = profile_target
         self.force = force
@@ -46,6 +49,7 @@ class ExecutionContext:
         self.dry_run = dry_run
         self.start_value_override = start_value_override
         self.end_value_override = end_value_override
+        self.discard_failed_pending = discard_failed_pending
         # Counters bumped by the access-sync paths so the run-end summary
         # can report grants/revokes totals without per-pipeline plumbing.
         # In dry-run mode they reflect what *would* have been applied.
@@ -163,6 +167,7 @@ def set_execution_context(
     dry_run: bool = False,
     start_value_override: Optional[str] = None,
     end_value_override: Optional[str] = None,
+    discard_failed_pending: bool = False,
 ) -> None:
     """Set the global execution context.
 
@@ -174,6 +179,7 @@ def set_execution_context(
         dry_run: Preview update-access changes without applying them
         start_value_override: Override start value for incremental loading (backfill)
         end_value_override: Override end value for incremental loading (backfill)
+        discard_failed_pending: Apply ``failed_pending_packages: discard``
     """
     global _execution_context
     _execution_context = ExecutionContext(
@@ -184,6 +190,7 @@ def set_execution_context(
         dry_run,
         start_value_override,
         end_value_override,
+        discard_failed_pending,
     )
 
 
@@ -214,6 +221,7 @@ def execution_context_scope(
     dry_run: bool = False,
     start_value_override: Optional[str] = None,
     end_value_override: Optional[str] = None,
+    discard_failed_pending: bool = False,
 ) -> Generator[ExecutionContext, None, None]:
     """Context manager that temporarily sets the global execution context.
 
@@ -229,6 +237,7 @@ def execution_context_scope(
         dry_run: Preview update-access changes without applying them.
         start_value_override: Override start value for incremental loading.
         end_value_override: Override end value for incremental loading.
+        discard_failed_pending: Apply ``failed_pending_packages: discard``.
 
     Yields:
         The newly created ExecutionContext.
@@ -243,6 +252,7 @@ def execution_context_scope(
         dry_run=dry_run,
         start_value_override=start_value_override,
         end_value_override=end_value_override,
+        discard_failed_pending=discard_failed_pending,
     )
     try:
         yield _execution_context  # type: ignore[arg-type]

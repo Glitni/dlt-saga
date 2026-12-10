@@ -78,6 +78,9 @@ class PipelineResult:
     # started) — developer feedback, not a run outcome. Excluded from the
     # `saga report` telemetry recorded by `_record_run`.
     config_error: bool = False
+    # True when a load package an earlier run left pending kept the pipeline
+    # from extracting, which ``--discard-failed-pending`` gets past.
+    blocked_by_pending_package: bool = False
 
     def __post_init__(self) -> None:
         # The error leaves the process (stderr summary, run records, notifiers),
@@ -247,6 +250,7 @@ class Session:
         start_value_override: Optional[str] = None,
         end_value_override: Optional[str] = None,
         exclude: Optional[List[str]] = None,
+        discard_failed_pending: bool = False,
     ) -> SessionResult:
         """Run data ingestion pipelines.
 
@@ -259,6 +263,8 @@ class Session:
             end_value_override: Override end value for incremental loading.
             exclude: Selector expressions whose matches are removed from the
                 selection. Exclusion wins over ``select``.
+            discard_failed_pending: Apply ``failed_pending_packages: discard``
+                to every pipeline in this run.
 
         Returns:
             SessionResult with per-pipeline outcomes.
@@ -269,6 +275,7 @@ class Session:
             full_refresh=full_refresh,
             start_value_override=start_value_override,
             end_value_override=end_value_override,
+            discard_failed_pending=discard_failed_pending,
         ):
 
             def _ingest_and_record() -> SessionResult:
@@ -338,6 +345,7 @@ class Session:
         start_value_override: Optional[str] = None,
         end_value_override: Optional[str] = None,
         exclude: Optional[List[str]] = None,
+        discard_failed_pending: bool = False,
     ) -> SessionResult:
         """Run both ingest and historize sequentially.
 
@@ -356,6 +364,8 @@ class Session:
             end_value_override: Override end value for incremental loading.
             exclude: Selector expressions whose matches are removed from the
                 selection. Exclusion wins over ``select``.
+            discard_failed_pending: Apply ``failed_pending_packages: discard``
+                to every pipeline in this run.
 
         Returns:
             SessionResult combining ingest and historize outcomes.
@@ -366,6 +376,7 @@ class Session:
             full_refresh=full_refresh,
             start_value_override=start_value_override,
             end_value_override=end_value_override,
+            discard_failed_pending=discard_failed_pending,
         ):
 
             def _run_and_record() -> SessionResult:
@@ -1291,6 +1302,7 @@ class Session:
                 # by the run itself is a run failure and is recorded, ValueError
                 # included (an API error, undecodable data, a source-state check).
                 from dlt_saga.pipelines.load_abort import LoadAbandonedError
+                from dlt_saga.pipelines.pending_packages import PendingPackageError
 
                 config_error = isinstance(e, PipelineConfigError)
                 # A ValueError's message is written to be actionable, and an
@@ -1317,6 +1329,7 @@ class Session:
                     error=str(e),
                     config=config,
                     config_error=config_error,
+                    blocked_by_pending_package=isinstance(e, PendingPackageError),
                 )
 
     # -------------------------------------------------------------------

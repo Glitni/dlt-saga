@@ -40,6 +40,7 @@ class TestProcessResourceExcludesDltTables:
         p.table_name = "orders"
         p.pipeline_name = "shop__orders"
         p.pipeline = MagicMock()
+        p.pipeline.has_pending_data = False
         return p
 
     def test_dlt_system_tables_excluded_child_tables_kept(self):
@@ -97,6 +98,7 @@ class TestLegacyDestinationCompatibility:
         p.pipeline_name = "shop__orders"
         p.table_name = "orders"
         p.pipeline = MagicMock()
+        p.pipeline.has_pending_data = False
         p.destination = destination
         p.target_writer = MagicMock()
         p.target_writer.config.min_rows = min_rows
