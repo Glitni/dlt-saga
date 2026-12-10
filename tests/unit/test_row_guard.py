@@ -201,11 +201,8 @@ class TestPendingPackageDisposal:
     that disposal can go wrong.
     """
 
-    def _pipeline_with_pending(self, preexisting=()):
-        pipeline = _pipeline({"orders": 0})
-        pipeline.list_normalized_load_packages.return_value = list(preexisting)
-        pipeline.list_extracted_load_packages.return_value = []
-        return pipeline
+    def _pipeline_with_pending(self):
+        return _pipeline({"orders": 0})
 
     def test_rejected_package_is_dropped(self):
         pipeline = self._pipeline_with_pending()
@@ -214,26 +211,6 @@ class TestPendingPackageDisposal:
             RowGuard(min_rows=1, table_name="orders").run(pipeline, "data")
 
         pipeline.abort_packages.assert_called_once()
-
-    def test_preexisting_packages_are_named_when_also_discarded(self, caplog):
-        """dlt drops them together, so the collateral loss is stated."""
-        pipeline = self._pipeline_with_pending(["load_1700000000", "load_1700000001"])
-
-        with caplog.at_level(logging.WARNING):
-            with pytest.raises(MinRowsNotMetError):
-                RowGuard(min_rows=1, table_name="orders").run(pipeline, "data")
-
-        assert "earlier run" in caplog.text
-        assert "load_1700000000" in caplog.text
-
-    def test_no_collateral_warning_when_nothing_was_pending(self, caplog):
-        pipeline = self._pipeline_with_pending()
-
-        with caplog.at_level(logging.WARNING):
-            with pytest.raises(MinRowsNotMetError):
-                RowGuard(min_rows=1, table_name="orders").run(pipeline, "data")
-
-        assert "earlier run" not in caplog.text
 
     def test_failed_drop_escalates_into_the_error(self, caplog):
         """The worst case: the package survives and the next run applies the
@@ -248,7 +225,7 @@ class TestPendingPackageDisposal:
 
         assert "next run" in str(exc.value)
         assert "could not be deleted" in str(exc.value)
-        assert "Could not drop the rejected load package" in caplog.text
+        assert "Could not drop the pending load package" in caplog.text
 
     def test_successful_drop_adds_no_warning_to_the_error(self):
         pipeline = self._pipeline_with_pending()

@@ -221,6 +221,12 @@ def _list_implementations():
     print(f"\n{len(impls)} implementation(s) found.")
 
 
+def _effective_discard_failed_pending(flag: bool) -> bool:
+    """The flag, or ``SAGA_DISCARD_FAILED_PENDING`` set by the orchestrator."""
+    env = (get_env("SAGA_DISCARD_FAILED_PENDING") or "").lower() == "true"
+    return flag or env
+
+
 def _validate_historize_flags(
     full_refresh: bool,
     partial_refresh: bool,
@@ -263,6 +269,14 @@ def _validate_historize_flags(
 # ---------------------------------------------------------------------------
 
 
+def _pending_package_hint(result: "SessionResult") -> Optional[str]:
+    """The closing line for pipelines a pending load package kept from running."""
+    from dlt_saga.pipelines.pending_packages import discard_hint
+
+    blocked = [f.pipeline_name for f in result.failures if f.blocked_by_pending_package]
+    return discard_hint(blocked) if blocked else None
+
+
 def _exit_if_failures(result: "SessionResult", command_name: str) -> None:
     """Surface each per-pipeline failure and exit non-zero if any failed.
 
@@ -293,6 +307,7 @@ def _exit_if_failures(result: "SessionResult", command_name: str) -> None:
         f"{command_name} failed: {result.failed}/{len(result.pipeline_results)} "
         "pipeline(s) failed"
     )
+    hint = _pending_package_hint(result)
     if get_console_format() == LogFormat.json.value:
         # The stderr echo would be bare text in the JSON stream: emit one
         # record per failure instead, each carrying its pipeline, through the
@@ -305,6 +320,8 @@ def _exit_if_failures(result: "SessionResult", command_name: str) -> None:
                     failure.pipeline_name,
                     failure.error or "(no error message)",
                 )
+        if hint:
+            logger.error(hint)
         raise typer.Exit(1)
     typer.echo(headline, err=True)
     logger.error(headline, extra=FILE_ONLY)
@@ -317,6 +334,10 @@ def _exit_if_failures(result: "SessionResult", command_name: str) -> None:
         # own issue-specific message and remediation.
         typer.echo(f"\n  {failure.pipeline_name}:", err=True)
         typer.echo(textwrap.indent(error, "      "), err=True)
+    if hint:
+        # Last on screen, so the way past a pending package isn't lost in the errors.
+        typer.echo(f"\n{hint}", err=True)
+        logger.error(hint, extra=FILE_ONLY)
     raise typer.Exit(1)
 
 
@@ -598,6 +619,16 @@ def ingest(
         "--end-value-override",
         help="Override end value for incremental loading (backfill). Defaults to current period.",
     ),
+    discard_failed_pending: bool = typer.Option(
+        False,
+        "--discard-failed-pending",
+        help=(
+            "Discard a load package an earlier run left pending if loading it "
+            "again fails, even when part of it is already in an append table "
+            "(failed_pending_packages: discard for this run). The package is "
+            "always loaded again first."
+        ),
+    ),
     yes: bool = typer.Option(False, "--yes", "-y", help="Skip confirmation prompts"),
 ):
     """Run data ingestion pipelines.
@@ -629,6 +660,9 @@ def ingest(
             profile_target,
             force=effective_force,
             full_refresh=full_refresh,
+            discard_failed_pending=_effective_discard_failed_pending(
+                discard_failed_pending
+            ),
             start_value_override=start_value_override,
             end_value_override=end_value_override,
         )
@@ -680,6 +714,7 @@ def ingest(
                 end_value_override=end_value_override,
                 force=force,
                 workers=workers,
+                discard_failed_pending=discard_failed_pending,
             )
 
         execute_with_impersonation(profile_target, _plan_ingest)
@@ -699,6 +734,7 @@ def ingest(
             start_value_override=start_value_override,
             end_value_override=end_value_override,
             exclude=list(exclude) if exclude else None,
+            discard_failed_pending=discard_failed_pending,
         )
     except (AuthenticationError, TargetCollisionError) as e:
         logger.error(str(e))
@@ -1005,6 +1041,7 @@ def _run_orchestrate(
     end_value_override: Optional[str],
     workers: int,
     yes: bool = False,
+    discard_failed_pending: bool = False,
 ) -> None:
     """Handle the orchestrator path for ``saga run``.
 
@@ -1087,6 +1124,7 @@ def _run_orchestrate(
             end_value_override=end_value_override,
             force=force,
             workers=workers,
+            discard_failed_pending=discard_failed_pending,
         )
 
     execute_with_impersonation(profile_target, _plan)
@@ -1132,6 +1170,16 @@ def run(
             "(ISO format: YYYY-MM-DD or 'YYYY-MM-DD HH:MM:SS')"
         ),
     ),
+    discard_failed_pending: bool = typer.Option(
+        False,
+        "--discard-failed-pending",
+        help=(
+            "Discard a load package an earlier run left pending if loading it "
+            "again fails, even when part of it is already in an append table "
+            "(failed_pending_packages: discard for this run). The package is "
+            "always loaded again first."
+        ),
+    ),
     yes: bool = typer.Option(False, "--yes", "-y", help="Skip confirmation prompts"),
     start_value_override: Optional[str] = typer.Option(
         None,
@@ -1175,6 +1223,9 @@ def run(
             profile_target,
             force=effective_force,
             full_refresh=False,
+            discard_failed_pending=_effective_discard_failed_pending(
+                discard_failed_pending
+            ),
             start_value_override=start_value_override,
             end_value_override=end_value_override,
         )
@@ -1204,6 +1255,7 @@ def run(
             end_value_override=end_value_override,
             workers=workers,
             yes=yes,
+            discard_failed_pending=discard_failed_pending,
         )
         return
 
@@ -1238,6 +1290,7 @@ def run(
             end_value_override=end_value_override,
             in_cloud_run=in_cloud_run,
             yes=yes,
+            discard_failed_pending=discard_failed_pending,
         )
 
 
@@ -1255,6 +1308,7 @@ def _run_phases(
     end_value_override: Optional[str],
     in_cloud_run: bool,
     yes: bool,
+    discard_failed_pending: bool = False,
 ) -> None:
     """Run the ingest and historize phases of `saga run` and report the outcome."""
     from dlt_saga.session import SessionResult
@@ -1296,6 +1350,7 @@ def _run_phases(
                 start_value_override=start_value_override,
                 end_value_override=end_value_override,
                 exclude=exclude_list,
+                discard_failed_pending=discard_failed_pending,
             )
             all_results.extend(r.pipeline_results)
         if run_historize and historize_cfgs:
@@ -1645,6 +1700,14 @@ def worker(
         "--end-value-override",
         help="Override end value for incremental loading (backfill)",
     ),
+    discard_failed_pending: bool = typer.Option(
+        False,
+        "--discard-failed-pending",
+        help=(
+            "Discard a load package an earlier run left pending if loading it "
+            "again fails (fallback: SAGA_DISCARD_FAILED_PENDING)."
+        ),
+    ),
 ):
     """Execute assigned pipelines from an execution plan.
 
@@ -1663,6 +1726,9 @@ def worker(
         profile_target,
         force=effective_force,
         full_refresh=full_refresh,
+        discard_failed_pending=_effective_discard_failed_pending(
+            discard_failed_pending
+        ),
         start_value_override=start_value_override,
         end_value_override=end_value_override,
     )

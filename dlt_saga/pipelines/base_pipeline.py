@@ -76,6 +76,9 @@ def build_target_config(config: Dict[str, Any]) -> TargetConfig:
         write_disposition=resolve_write_disposition(config),
         replace_strategy=config.get("replace_strategy"),
         min_rows=config.get("min_rows"),
+        failed_pending_packages=config.get(
+            "failed_pending_packages", "discard_if_safe"
+        ),
         schema_contract=config.get("schema_contract"),
         # Merge configuration
         merge_key=config.get("merge_key"),
@@ -684,10 +687,7 @@ class BasePipeline:
                 otherwise.
         """
         guard = self._build_row_guard()
-        if guard is None:
-            return self.destination.run_pipeline(self.pipeline, processed_data)
-
-        if not self._destination_accepts_guard():
+        if guard is not None and not self._destination_accepts_guard():
             raise ValueError(
                 f"min_rows is set on {self.pipeline_name}, but destination "
                 f"{type(self.destination).__name__} implements the older "
@@ -697,7 +697,28 @@ class BasePipeline:
                 "min_rows from this pipeline."
             )
 
+        self._finish_pending_packages()
+        if guard is None:
+            return self.destination.run_pipeline(self.pipeline, processed_data)
         return self.destination.run_pipeline(self.pipeline, processed_data, guard=guard)
+
+    def _finish_pending_packages(self) -> None:
+        """Load what an earlier run left pending, so dlt doesn't skip this data.
+
+        See :mod:`dlt_saga.pipelines.pending_packages`.
+        """
+        from dlt_saga.pipelines.pending_packages import (
+            DISCARD,
+            finish_pending_packages,
+        )
+        from dlt_saga.utility.cli.context import get_execution_context
+
+        policy = (
+            DISCARD
+            if get_execution_context().discard_failed_pending
+            else self.target_writer.config.failed_pending_packages
+        )
+        finish_pending_packages(self.pipeline, policy)
 
     def _build_row_guard(self) -> Any:
         """Build the pre-load row-count guard for this pipeline, if configured.

@@ -141,6 +141,7 @@ def setup_execution_context(
     update_access: bool = False,
     start_value_override: Optional[str] = None,
     end_value_override: Optional[str] = None,
+    discard_failed_pending: bool = False,
 ) -> None:
     """Set up execution context and validate destination type."""
     set_execution_context(
@@ -150,6 +151,7 @@ def setup_execution_context(
         update_access=update_access,
         start_value_override=start_value_override,
         end_value_override=end_value_override,
+        discard_failed_pending=discard_failed_pending,
     )
 
     context = get_execution_context()

@@ -47,11 +47,12 @@ def discard_pending_packages(pipeline: Any, target: str) -> bool:
         pipeline.abort_packages()
     except Exception as exc:
         logger.error(
-            "Could not drop the rejected load package for %s: %s. The next "
-            "run will pick it up unless it is cleared manually "
-            "(`saga destroy` or deleting the pipeline working directory).",
+            "Could not drop the pending load package(s) for %s: %s. The next "
+            "run will pick them up unless the pipeline's working directory "
+            "(%s) is deleted.",
             target,
             exc,
+            getattr(pipeline, "working_dir", "under ~/.dlt"),
         )
         return False
     return True
@@ -93,11 +94,12 @@ def abort_after_terminal_load_failure(pipeline: Any, exc: BaseException) -> bool
     except Exception as abort_exc:
         logger.warning(
             "Could not abort the load package for %s after a terminal load "
-            "failure: %s. The next run will retry it instead of extracting; "
-            "clear it with `dlt pipeline %s abort-packages`.",
+            "failure: %s. The next run loads it again before extracting; "
+            "clear it with `dlt pipeline %s --pipelines-dir %s abort-packages`.",
             pipeline.pipeline_name,
             abort_exc,
             pipeline.pipeline_name,
+            getattr(pipeline, "pipelines_dir", "~/.dlt/pipelines_*"),
         )
         return False
 

@@ -376,6 +376,7 @@ def run_orchestrator_mode(
     end_value_override: Optional[str] = None,
     force: bool = False,
     workers: Optional[int] = None,
+    discard_failed_pending: bool = False,
 ):
     """Run in orchestrator mode: create execution plan and trigger workers.
 
@@ -388,6 +389,9 @@ def run_orchestrator_mode(
             bypass change detection. (``full_refresh`` deliberately is *not*
             propagated — it requires interactive confirmation and must run
             from a local orchestrator.)
+        discard_failed_pending: Forwarded to the trigger as
+            ``SAGA_DISCARD_FAILED_PENDING``, for workers whose dlt working
+            directory outlives a run.
         workers: Per-task concurrency cap. Forwarded to workers as
             ``SAGA_WORKER_CONCURRENCY`` so multi-pipeline ``task_group``s
             don't fan out to as many threads as they have pipelines.
@@ -459,6 +463,7 @@ def run_orchestrator_mode(
             command=command,
             debug=debug_logging,
             force=force,
+            discard_failed_pending=discard_failed_pending,
             worker_concurrency=resolved_workers,
             job_labels=user_job_labels(),
         )

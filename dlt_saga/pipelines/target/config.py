@@ -252,6 +252,29 @@ class TargetConfig:
         },
     )
 
+    # Load packages an earlier run left pending
+    failed_pending_packages: str = field(
+        default="discard_if_safe",
+        metadata={
+            "description": (
+                "What to do with a load package an earlier run left pending "
+                "(interrupted, or failed with a retryable error) when loading "
+                "it again before this run extracts fails. 'discard_if_safe' "
+                "(default) discards it unless part of it was already loaded "
+                "into an append table, whose rows would stay behind and could "
+                "not be told apart; then the run fails and names the table. "
+                "'fail' never discards: the run fails until the cause is fixed "
+                "or it is re-run with --discard-failed-pending. 'discard' "
+                "always discards, warning when an append table keeps part of "
+                "the package. A package is always loaded again first, and a "
+                "discarded one is extracted again by the run. Ignored by "
+                "native_load and historize-only pipelines, which do not load "
+                "through dlt."
+            ),
+            "enum": ["discard_if_safe", "fail", "discard"],
+        },
+    )
+
     # Schema contract
     schema_contract: Optional[Union[str, Dict[str, str]]] = field(
         default=None,
@@ -505,6 +528,7 @@ class TargetConfig:
         self._validate_column_identifiers()
         self._validate_insert_api()
         self._validate_min_rows()
+        self._validate_failed_pending_packages()
         validate_schema_contract(self.schema_contract)
         self._normalize_keys()
         self._validate_nullable_key_columns()
@@ -647,6 +671,17 @@ class TargetConfig:
             raise ValueError(
                 f"min_rows must be >= 1, got {self.min_rows}. Omit the key to "
                 "disable the guard."
+            )
+
+    def _validate_failed_pending_packages(self):
+        """Validate what to do with a pending package that fails to load again."""
+        from dlt_saga.pipelines.pending_packages import FAILED_PENDING_POLICIES
+
+        if self.failed_pending_packages not in FAILED_PENDING_POLICIES:
+            raise ValueError(
+                "failed_pending_packages must be one of "
+                f"{', '.join(FAILED_PENDING_POLICIES)}, got "
+                f"{self.failed_pending_packages!r}"
             )
 
     def _normalize_keys(self):
