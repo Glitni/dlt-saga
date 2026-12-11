@@ -3,7 +3,7 @@
 import logging
 import time
 from datetime import datetime, timezone
-from typing import Any, Dict, Optional, Tuple
+from typing import Any, Callable, Dict, Iterator, Optional, Tuple
 from urllib.parse import quote_plus
 
 import connectorx as cx
@@ -298,6 +298,41 @@ class DatabaseClient:
             return text.replace("\\", "\\\\").replace("'", "\\'")
         return text.replace("'", "''")
 
+    def _reads_with_bigquery_client(self) -> bool:
+        """Whether this source is read with the BigQuery client rather than ConnectorX."""
+        return (
+            self.config.database_type or ""
+        ).lower() == "bigquery" and not self._has_bigquery_credentials()
+
+    def iter_arrow(
+        self,
+        incremental_value: Optional[Any] = None,
+        incremental_column: Optional[str] = None,
+    ) -> Iterator[Any]:
+        """Run the query and return its result as an iterator of Arrow data.
+
+        A source read with the BigQuery client is streamed in record batches as
+        the consumer pulls them, so the result never has to fit in memory; only
+        the query is retried, since a stream that fails partway can't be
+        restarted without repeating rows already handed on. Every other source
+        is fetched whole and returned as a single table.
+
+        Args:
+            incremental_value: Value for incremental loading (if applicable)
+            incremental_column: Column name for incremental loading (if applicable)
+
+        Returns:
+            Iterator of Arrow record batches or tables
+        """
+        if not self._reads_with_bigquery_client():
+            return iter(
+                [self.fetch_data(incremental_value, incremental_column, "arrow")]
+            )
+
+        query = self._build_query(incremental_value, incremental_column)
+        logger.debug(f"Executing query: {query}")
+        return self._query_bigquery(query, self._iter_bigquery_arrow)
+
     def fetch_data(
         self,
         incremental_value: Optional[Any] = None,
@@ -390,6 +425,41 @@ class DatabaseClient:
         Returns:
             Arrow table, Pandas DataFrame, or Polars DataFrame
         """
+
+        def materialize(_client: Any, rows: Any) -> Any:
+            if return_type == "arrow":
+                result = rows.to_arrow()
+            elif return_type == "pandas":
+                result = rows.to_dataframe()
+            elif return_type == "polars":
+                try:
+                    import polars as pl
+                except ImportError as e:
+                    raise ValueError(
+                        "Polars is not installed. To use return_type='polars', "
+                        "install it with: pip install dlt-saga[polars]"
+                    ) from e
+
+                result = pl.from_arrow(rows.to_arrow())
+            else:
+                raise ValueError(f"Unsupported return_type: {return_type}")
+
+            logger.info(f"Fetched {len(result)} rows from BigQuery")
+            return result
+
+        return self._query_bigquery(query, materialize)
+
+    def _query_bigquery(self, query: str, read: Callable[[Any, Any], Any]) -> Any:
+        """Run *query* with the BigQuery client and return ``read(client, rows)``.
+
+        The query and the read are retried together on transient errors (e.g.
+        EXTERNAL_QUERY connection failures) with exponential backoff using
+        config.max_retries and config.retry_backoff_base.
+
+        Args:
+            query: SQL query to execute
+            read: Turns the client and the finished query's rows into the result
+        """
         from google.api_core.exceptions import BadRequest, ServerError
 
         from dlt_saga.utility.cli.context import get_execution_context
@@ -415,32 +485,7 @@ class DatabaseClient:
 
         for attempt in range(max_retries + 1):
             try:
-                # Execute query and get results
-                query_job = client.query(query)
-
-                if return_type == "arrow":
-                    # Return as Arrow table
-                    result = query_job.to_arrow()
-                elif return_type == "pandas":
-                    # Return as Pandas DataFrame
-                    result = query_job.to_dataframe()
-                elif return_type == "polars":
-                    # Convert Arrow to Polars
-                    try:
-                        import polars as pl
-                    except ImportError as e:
-                        raise ValueError(
-                            "Polars is not installed. To use return_type='polars', "
-                            "install it with: pip install dlt-saga[polars]"
-                        ) from e
-
-                    arrow_table = query_job.to_arrow()
-                    result = pl.from_arrow(arrow_table)
-                else:
-                    raise ValueError(f"Unsupported return_type: {return_type}")
-
-                logger.info(f"Fetched {len(result)} rows from BigQuery")
-                return result
+                return read(client, client.query(query).result())
             except (BadRequest, ServerError) as e:
                 # Retry on transient EXTERNAL_QUERY failures (e.g. connection slot exhaustion)
                 # and server errors (500, 503)
@@ -459,6 +504,28 @@ class DatabaseClient:
                     continue
 
                 raise
+
+    @staticmethod
+    def _iter_bigquery_arrow(client: Any, rows: Any) -> Iterator[Any]:
+        """Yield a query result as Arrow record batches, holding a few pages at a time."""
+        if rows.total_rows == 0:
+            # An empty table still carries the result's schema.
+            yield rows.to_arrow(create_bqstorage_client=False)
+            logger.info("Fetched 0 rows from BigQuery")
+            return
+
+        # to_arrow_iterable reads over the Storage Read API only when handed a
+        # client; this creates and closes one the way to_arrow does internally.
+        bqstorage_client = client._ensure_bqstorage_client()
+        fetched = 0
+        try:
+            for batch in rows.to_arrow_iterable(bqstorage_client=bqstorage_client):
+                fetched += batch.num_rows
+                yield batch
+        finally:
+            if bqstorage_client is not None:
+                bqstorage_client.transport.close()
+        logger.info(f"Fetched {fetched} rows from BigQuery")
 
     def _fetch_from_duckdb(self, query: str, return_type: str = "arrow") -> Any:
         """Fetch data from DuckDB using the native client.
@@ -525,7 +592,7 @@ class DatabaseClient:
             # real fetch will: BigQuery-with-ADC and DuckDB don't go through
             # ConnectorX, so probing them with cx.read_sql would fail spuriously.
             dbtype = (self.config.database_type or "").lower()
-            if dbtype == "bigquery" and not self._has_bigquery_credentials():
+            if self._reads_with_bigquery_client():
                 self._fetch_from_bigquery(probe, "arrow")
             elif dbtype == "duckdb":
                 self._fetch_from_duckdb(probe, "arrow")

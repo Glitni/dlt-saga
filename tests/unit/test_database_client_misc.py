@@ -154,7 +154,7 @@ class TestFalsyWatermark:
             return "arrow-table"
 
         pipeline.client = MagicMock()
-        pipeline.client.fetch_data.side_effect = fake_fetch
+        pipeline.client.iter_arrow.side_effect = fake_fetch
         pipeline._get_source_description = MagicMock(return_value="postgres table: t")
         return pipeline, captured
 
@@ -176,6 +176,123 @@ class TestFalsyWatermark:
         ):
             pipeline.extract_data()
         assert captured["incremental_value"] == 100
+
+
+class TestIterArrow:
+    """iter_arrow streams a BigQuery client read as Arrow record batches,
+    retrying only the query, and hands every other source over as one table."""
+
+    def _client(self):
+        return DatabaseClient(
+            DatabaseConfig(
+                database_type="bigquery",
+                source_database="proj",
+                source_table="t",
+                max_retries=2,
+                retry_backoff_base=2,
+            )
+        )
+
+    def _bq_client(self, rows):
+        bq = MagicMock()
+        bq.query.return_value.result.return_value = rows
+        return bq
+
+    def _rows(self, batches, total_rows):
+        rows = MagicMock()
+        rows.total_rows = total_rows
+        rows.to_arrow_iterable.return_value = iter(batches)
+        return rows
+
+    def _iter(self, client, bq):
+        context = MagicMock()
+        context.get_database.return_value = "proj"
+        with (
+            patch(
+                "dlt_saga.utility.cli.context.get_execution_context",
+                return_value=context,
+            ),
+            patch(
+                "dlt_saga.utility.gcp.client_pool.bigquery_pool.get_client",
+                return_value=bq,
+            ),
+            patch("dlt_saga.pipelines.database.client.time.sleep"),
+            patch.object(client, "_has_bigquery_credentials", return_value=False),
+        ):
+            return client.iter_arrow()
+
+    @staticmethod
+    def _batch(*ids):
+        import pyarrow as pa
+
+        return pa.record_batch([pa.array(ids)], names=["id"])
+
+    def test_streams_batches_and_closes_storage_client(self):
+        first, second = self._batch(1, 2), self._batch(3)
+        rows = self._rows([first, second], total_rows=3)
+        bq = self._bq_client(rows)
+
+        batches = self._iter(self._client(), bq)
+        bq._ensure_bqstorage_client.assert_not_called()  # nothing read yet
+
+        assert list(batches) == [first, second]
+        storage = bq._ensure_bqstorage_client.return_value
+        rows.to_arrow_iterable.assert_called_once_with(bqstorage_client=storage)
+        storage.transport.close.assert_called_once()
+
+    def test_empty_result_yields_schema_bearing_table(self):
+        rows = self._rows([], total_rows=0)
+        bq = self._bq_client(rows)
+
+        assert list(self._iter(self._client(), bq)) == [rows.to_arrow.return_value]
+        rows.to_arrow.assert_called_once_with(create_bqstorage_client=False)
+        bq._ensure_bqstorage_client.assert_not_called()
+
+    def test_query_is_retried_on_server_error(self):
+        from google.api_core.exceptions import InternalServerError
+
+        batch = self._batch(1)
+        rows = self._rows([batch], total_rows=1)
+        bq = MagicMock()
+        bq.query.return_value.result.side_effect = [
+            InternalServerError("backend error"),
+            rows,
+        ]
+
+        assert list(self._iter(self._client(), bq)) == [batch]
+        assert bq.query.call_count == 2
+
+    def test_other_sources_yield_one_table(self):
+        client = DatabaseClient(
+            DatabaseConfig(
+                connection_string="postgresql://u:p@h/d",
+                database_type="postgres",
+                source_table="t",
+            )
+        )
+        with patch.object(client, "fetch_data", return_value="table") as fetch:
+            assert list(client.iter_arrow(5, "seq")) == ["table"]
+        fetch.assert_called_once_with(5, "seq", "arrow")
+
+    def test_fetch_data_still_returns_a_table(self):
+        rows = self._rows([], total_rows=3)
+        bq = self._bq_client(rows)
+        client = self._client()
+        context = MagicMock()
+        context.get_database.return_value = "proj"
+        with (
+            patch(
+                "dlt_saga.utility.cli.context.get_execution_context",
+                return_value=context,
+            ),
+            patch(
+                "dlt_saga.utility.gcp.client_pool.bigquery_pool.get_client",
+                return_value=bq,
+            ),
+            patch.object(client, "_has_bigquery_credentials", return_value=False),
+        ):
+            assert client.fetch_data() is rows.to_arrow.return_value
+        rows.to_arrow_iterable.assert_not_called()
 
 
 class TestFetchFromDuckdb:
