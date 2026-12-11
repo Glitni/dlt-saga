@@ -337,6 +337,97 @@ class TestLogSourceColumns:
         assert mgr.get_last_source_columns("p") is None
 
 
+class TestLogKeySweeps:
+    def test_column_left_out_of_a_write_without_deletion_keys(self):
+        mgr = _manager(["pipeline_name", "source_columns"])
+        mgr.write_log_entry(_entry())
+        assert "key_sweeps" not in mgr.destination.execute_sql.call_args.args[0]
+
+    def test_insert_carries_the_applied_sweeps(self):
+        mgr = _manager(["pipeline_name", "source_columns", "key_sweeps"])
+        mgr.write_log_entry(_entry(key_sweeps='{"keys": "2026-01-02"}'))
+        sql = mgr.destination.execute_sql.call_args.args[0]
+        assert "key_sweeps" in sql and '{"keys": "2026-01-02"}' in sql
+
+    def test_log_table_without_the_column_is_migrated_on_first_write(self):
+        mgr = _manager(["pipeline_name", "source_columns"])
+        mgr.destination.execute_sql.side_effect = [RuntimeError("no column"), None]
+
+        mgr.write_log_entry(_entry(key_sweeps="{}"))
+
+        mgr.destination.add_column.assert_called_once_with(
+            "schema", "_saga_historize_log", "key_sweeps", "STRING"
+        )
+        assert mgr.destination.execute_sql.call_count == 2
+
+    def test_column_added_by_another_pipeline_meanwhile_is_not_an_error(self):
+        mgr = _manager(["pipeline_name", "source_columns"])
+        dest = mgr.destination
+        dest.execute_sql.side_effect = [RuntimeError("no column"), None]
+        dest.list_table_columns.side_effect = [
+            [("source_columns", "STRING")],
+            [("source_columns", "STRING"), ("key_sweeps", "STRING")],
+        ]
+        dest.add_column.side_effect = RuntimeError("concurrent metadata update")
+
+        mgr.write_log_entry(_entry(key_sweeps="{}"))
+
+        assert dest.execute_sql.call_count == 2
+
+    def test_failed_column_add_propagates_when_the_column_is_still_missing(self):
+        mgr = _manager(["pipeline_name", "source_columns"])
+        mgr.destination.execute_sql.side_effect = RuntimeError("no column")
+        mgr.destination.add_column.side_effect = RuntimeError("PERMISSION_DENIED")
+
+        with pytest.raises(RuntimeError, match="PERMISSION_DENIED"):
+            mgr.write_log_entry(_entry(key_sweeps="{}"))
+
+    def _state_row(self, key_sweeps):
+        row = MagicMock()
+        row.snapshot_value = "2026-01-01"
+        row.key_sweeps = key_sweeps
+        return row
+
+    def test_applied_sweeps_read_with_the_state(self):
+        mgr = _manager(["key_sweeps"])
+        mgr.destination.execute_sql.return_value = [
+            self._state_row('{"keys": "2026-01-02"}')
+        ]
+
+        state = mgr.get_pipeline_state("p", with_key_sweeps=True)
+
+        assert state.key_sweeps == {"keys": "2026-01-02"}
+        assert mgr.destination.execute_sql.call_count == 1
+        assert "key_sweeps" in mgr.destination.execute_sql.call_args.args[0]
+
+    def test_state_read_without_the_column_unless_asked(self):
+        mgr = _manager(["key_sweeps"])
+        mgr.destination.execute_sql.return_value = [self._state_row("{}")]
+        mgr.get_pipeline_state("p")
+        assert "key_sweeps" not in mgr.destination.execute_sql.call_args.args[0]
+
+    @pytest.mark.parametrize("stored", [None, "", "not json", "[1]"])
+    def test_applied_sweeps_unknown(self, stored):
+        mgr = _manager(["key_sweeps"])
+        mgr.destination.execute_sql.return_value = [self._state_row(stored)]
+        assert mgr.get_pipeline_state("p", with_key_sweeps=True).key_sweeps == {}
+
+    def test_log_table_without_the_column_still_gives_the_state(self):
+        """A missing column must not read as "no run yet", which would rebuild."""
+        mgr = _manager([])
+        mgr.destination.execute_sql.side_effect = [
+            RuntimeError("column key_sweeps not found"),
+            [self._state_row(None)],
+        ]
+
+        state = mgr.get_pipeline_state("p", with_key_sweeps=True)
+
+        assert state.has_successful_run
+        assert state.key_sweeps == {}
+        mgr.destination.execute_sql.assert_called()
+        assert mgr.destination.execute_sql.call_count == 2
+
+
 class TestNestedFields:
     """A struct column's field drift is taken in place, like column drift,
     on a destination that supports it; a retyped nested scalar is still

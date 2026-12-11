@@ -6,7 +6,7 @@ detects primary key configuration changes, and determines what work needs to be 
 
 import logging
 from dataclasses import dataclass, field
-from typing import Any, List, Optional, Sequence, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 from dlt_saga.utility.cli.logging import PrefixedLoggerAdapter
 from dlt_saga.utility.sql import looks_like_missing_table
@@ -39,12 +39,15 @@ class HistorizeLogEntry:
     # next run tell a column that just disappeared (worth a warning) from one
     # that has been gone for a while.
     source_columns: Optional[str] = None
+    # JSON object: per deletion_keys pipeline, the newest sweep applied so far.
+    # None for a pipeline without deletion_keys.
+    key_sweeps: Optional[str] = None
 
 
 # Columns added to the log table after its first release, with their logical
 # type. A table created before one existed gets it on the first write that
 # needs it (see ``write_log_entry``).
-LOG_COLUMNS_ADDED_LATER = {"source_columns": "string"}
+LOG_COLUMNS_ADDED_LATER = {"source_columns": "string", "key_sweeps": "string"}
 
 # Fingerprint keys that only decide which columns the change-detection hash
 # covers; see ``HistorizeStateManager.fingerprint_changes``. An excluded
@@ -178,7 +181,8 @@ class HistorizeStateManager:
                 started_at {d.type_name("timestamp")},
                 finished_at {d.type_name("timestamp")},
                 status {d.type_name("string")},
-                source_columns {d.type_name("string")}
+                source_columns {d.type_name("string")},
+                key_sweeps {d.type_name("string")}
             )
             {d.partition_cluster_ddl("started_at", LOG_CLUSTER_COLUMNS)}
         """
@@ -198,18 +202,36 @@ class HistorizeStateManager:
         last_started_at: Optional[Any] = None
         config_fingerprint: Optional[str] = None  # base64-encoded JSON
         has_successful_run: bool = False
+        # Per deletion_keys pipeline, the newest sweep applied; empty when
+        # not asked for or unknown.
+        key_sweeps: Dict[str, str] = field(default_factory=dict)
 
     def get_pipeline_state(
-        self, pipeline_name: str
+        self, pipeline_name: str, with_key_sweeps: bool = False
     ) -> "HistorizeStateManager.PipelineState":
         """Fetch all relevant state for a pipeline in a single query.
 
         Returns snapshot_value, finished_at, and config_fingerprint from the
         last successful run.
         Creates the log table on first access if it doesn't exist.
+
+        ``with_key_sweeps`` also reads which key sweeps that run had applied.
+        A log table created before the column existed is read without it:
+        unknown only costs applying sweeps again, which changes nothing.
         """
+        try:
+            return self._read_pipeline_state(pipeline_name, with_key_sweeps)
+        except Exception:
+            if not with_key_sweeps:
+                raise
+            return self._read_pipeline_state(pipeline_name, False)
+
+    def _read_pipeline_state(
+        self, pipeline_name: str, with_key_sweeps: bool
+    ) -> "HistorizeStateManager.PipelineState":
         q = self.log_table_id
         safe_name = self.destination.escape_string_literal(pipeline_name)
+        key_sweeps = ", key_sweeps" if with_key_sweeps else ""
         # snapshot_value IS NOT NULL excludes empty-source runs: a full reprocess
         # over an empty/fully-filtered source has no max snapshot, so it does not
         # establish a baseline. Reading such an entry as the last successful run
@@ -217,7 +239,7 @@ class HistorizeStateManager:
         # real prior baseline. Also self-heals pre-existing tables poisoned with a
         # NULL-snapshot completed row.
         sql = f"""
-            SELECT snapshot_value, finished_at, started_at, config_fingerprint
+            SELECT snapshot_value, finished_at, started_at, config_fingerprint{key_sweeps}
             FROM {q}
             WHERE pipeline_name = '{safe_name}'
               AND status = 'completed'
@@ -230,8 +252,10 @@ class HistorizeStateManager:
         except Exception as exc:
             # Only treat "table doesn't exist" as a recoverable case. Permission
             # denials, network errors, and SQL errors propagate so the operator
-            # sees them instead of silently re-processing all history.
-            if not looks_like_missing_table(exc):
+            # sees them instead of silently re-processing all history. With
+            # key_sweeps the caller reads again without it first: a missing
+            # column can read like a missing table.
+            if with_key_sweeps or not looks_like_missing_table(exc):
                 raise
             self.ensure_log_table()
             return self.PipelineState()
@@ -243,8 +267,26 @@ class HistorizeStateManager:
                 last_started_at=rows[0].started_at,
                 config_fingerprint=rows[0].config_fingerprint,
                 has_successful_run=True,
+                key_sweeps=self._parse_key_sweeps(rows[0].key_sweeps)
+                if with_key_sweeps
+                else {},
             )
         return self.PipelineState()
+
+    @staticmethod
+    def _parse_key_sweeps(stored: Optional[str]) -> Dict[str, str]:
+        """The applied sweeps a log row recorded; empty when it recorded none."""
+        import json
+
+        if not stored:
+            return {}
+        try:
+            consumed = json.loads(stored)
+        except ValueError:
+            return {}
+        if not isinstance(consumed, dict):
+            return {}
+        return {str(name): str(sweep) for name, sweep in consumed.items()}
 
     @staticmethod
     def compute_fingerprint(config: Any) -> str:
@@ -292,6 +334,11 @@ class HistorizeStateManager:
             # would, requires full), so it is pinned there: describing the
             # source differently must not force a rebuild that changes nothing.
             "delivery": config.delivery if config.has_validity_end else "full",
+            # Whether the table carries the deleted flag: an scd1 table gains
+            # the column with track_deletions or deletion_keys, which existing
+            # rows don't have. Which pipelines deletion_keys lists is not
+            # fingerprinted: a sweep only decides future deletions.
+            "is_deleted_output": config.emits_is_deleted,
             # Each derived column's definition, by output name. An entry present
             # on both sides with another definition redefines what a stored
             # column holds, so it blocks (see fingerprint_changes); an entry on
@@ -325,6 +372,10 @@ class HistorizeStateManager:
         decoded.setdefault("delivery", "full")
         decoded.setdefault("json_columns", {})
         decoded.setdefault("exclude_columns", [])
+        decoded.setdefault(
+            "is_deleted_output",
+            decoded["strategy"] == "scd2" or bool(decoded.get("track_deletions")),
+        )
         return decoded
 
     def fingerprint_changes(
@@ -428,12 +479,20 @@ class HistorizeStateManager:
             return f"'{self.destination.escape_string_literal(str(v))}'"
 
         q = self.log_table_id
+        # Named only when set, so a log table created before the column
+        # existed is migrated by the pipelines that use it and no others.
+        key_sweeps_column = ", key_sweeps" if entry.key_sweeps is not None else ""
+        key_sweeps_value = (
+            f",\n                {_fmt(entry.key_sweeps)}"
+            if entry.key_sweeps is not None
+            else ""
+        )
         sql = f"""
             INSERT INTO {q}
             (pipeline_name, source_table, target_table, snapshot_value,
              new_or_changed_rows, deleted_rows,
              config_fingerprint, is_full_reprocess, started_at, finished_at, status,
-             source_columns)
+             source_columns{key_sweeps_column})
             VALUES (
                 {_fmt(entry.pipeline_name)},
                 {_fmt(entry.source_table)},
@@ -446,7 +505,7 @@ class HistorizeStateManager:
                 {_fmt(entry.started_at)},
                 {_fmt(entry.finished_at)},
                 {_fmt(entry.status)},
-                {_fmt(entry.source_columns)}
+                {_fmt(entry.source_columns)}{key_sweeps_value}
             )
         """
         try:
@@ -456,34 +515,48 @@ class HistorizeStateManager:
             # Migrating only on failure keeps the happy path free of catalog
             # reads; nothing was written, so retrying once is safe. Any other
             # failure re-raises unchanged.
-            if not self._add_missing_log_columns():
+            written = {"source_columns"}
+            if entry.key_sweeps is not None:
+                written.add("key_sweeps")
+            if not self._add_missing_log_columns(written):
                 raise
             self.destination.execute_sql(sql, self.schema)
 
-    def _add_missing_log_columns(self) -> bool:
-        """Add the columns in ``LOG_COLUMNS_ADDED_LATER`` the log table lacks.
+    def _add_missing_log_columns(self, written: set) -> bool:
+        """Add the ``LOG_COLUMNS_ADDED_LATER`` columns a write named and the table lacks.
 
         Returns whether any column was added.
         """
-        existing = {
+        existing = self._log_columns()
+        added = False
+        for column, logical_type in LOG_COLUMNS_ADDED_LATER.items():
+            if column in existing or column not in written:
+                continue
+            try:
+                self.destination.add_column(
+                    self.schema,
+                    self.log_table_name,
+                    column,
+                    self.destination.type_name(logical_type),
+                )
+            except Exception:
+                # Every pipeline in the schema shares this table, so another
+                # one may have added the column while this one tried to.
+                if column not in self._log_columns():
+                    raise
+            else:
+                self.logger.info(f"Added column {column} to {self.log_table_id}")
+            added = True
+        return added
+
+    def _log_columns(self) -> set:
+        """Lower-cased names of the log table's columns, read from the catalog."""
+        return {
             name.lower()
             for name, _ in self.destination.list_table_columns(
                 self.schema, self.log_table_name
             )
         }
-        added = False
-        for column, logical_type in LOG_COLUMNS_ADDED_LATER.items():
-            if column in existing:
-                continue
-            self.destination.add_column(
-                self.schema,
-                self.log_table_name,
-                column,
-                self.destination.type_name(logical_type),
-            )
-            self.logger.info(f"Added column {column} to {self.log_table_id}")
-            added = True
-        return added
 
     def get_last_source_columns(self, pipeline_name: str) -> Optional[List[str]]:
         """The source column names the last successful run recorded.

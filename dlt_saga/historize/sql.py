@@ -10,6 +10,7 @@ Adapts patterns from:
 """
 
 import logging
+from dataclasses import dataclass
 from datetime import date, datetime, timedelta
 from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 
@@ -32,6 +33,27 @@ SCD1_FINAL_DELETION_RANK = "9999-12-31 23:59:59"
 
 # Most date ranges one insert_only stored-key check is bounded by.
 STORED_SCOPE_MAX_RANGES = 50
+
+# The column of a key table whose distinct values each identify one sweep.
+KEY_SWEEP_STAMP_COLUMN = "_dlt_ingested_at"
+KEY_SWEEP_STAGING_TABLE = "_historize_key_sweep"
+
+
+@dataclass(frozen=True)
+class KeySweepBatch:
+    """The sweeps of one ``deletion_keys`` entry that a run applies.
+
+    Attributes:
+        key_table_id: Full id of the table holding the sweeps.
+        sweeps: Chronologically ordered sweep stamps; non-empty.
+        scope_column: Column bounding which stored versions a sweep judges.
+        previous_sweep: The newest sweep before ``sweeps``, when there is one.
+    """
+
+    key_table_id: str
+    sweeps: Tuple[str, ...]
+    scope_column: Optional[str] = None
+    previous_sweep: Optional[str] = None
 
 
 def snapshot_range_filter(destination: Any, column: str, snapshots: List[str]) -> str:
@@ -724,7 +746,7 @@ snapshot_sequence AS (
     @property
     def _has_deleted_column(self) -> bool:
         """Whether the target carries the deleted flag (always for scd2)."""
-        return self.config.has_validity_end or bool(self.config.track_deletions)
+        return self.config.emits_is_deleted
 
     def build_drop_target_table_sql(self) -> str:
         """DROP TABLE IF EXISTS for the historized target table."""
@@ -1720,10 +1742,14 @@ deletion_rows AS (
                 recorded baseline matches what was processed.
             target_is_empty: The target holds no rows (full reprocess).
         """
+        # ``deletions``: a key's absence from a snapshot is read as a deletion.
+        # ``flagged``: the target carries the deleted flag, which key sweeps
+        # also set (see build_key_sweep_sql) without reading absence here.
         deletions = bool(self.config.track_deletions)
+        flagged = self._has_deleted_column
         pk_cols = self._pk_cols_sql()
         data_cols = list(self.primary_key) + list(value_columns)
-        system_cols = [self.valid_from] + ([self.is_deleted] if deletions else [])
+        system_cols = [self.valid_from] + ([self.is_deleted] if flagged else [])
         all_cols = data_cols + system_cols
         all_cols_sql = self._qcols(all_cols)
         q_vf = self._q(self.valid_from)
@@ -1741,7 +1767,7 @@ deletion_rows AS (
                 self._snap_src, snapshot_upper_bound
             )
 
-        batch_deleted = f", FALSE AS {q_del}" if deletions else ""
+        batch_deleted = f", FALSE AS {q_del}" if flagged else ""
         # With deletions every candidate carries the snapshot it ranks at
         # (see _scd1_deletion_ctes); otherwise that is valid_from itself.
         rank_at = f", {self._snap_src} AS _saga_rank_at" if deletions else ""
@@ -1805,7 +1831,7 @@ WHEN NOT MATCHED THEN
             if deletions
             else ""
         )
-        output_deleted = f", {q_del}" if deletions else ""
+        output_deleted = f", {q_del}" if flagged else ""
         counts = (
             f"SUM(CASE WHEN {q_del} THEN 0 ELSE 1 END) AS new_or_changed_rows,\n"
             f"  SUM(CASE WHEN {q_del} THEN 1 ELSE 0 END) AS deleted_rows"
@@ -1815,7 +1841,7 @@ WHEN NOT MATCHED THEN
         # The deleted flag is part of a version's values: deleting a key, or
         # bringing it back unchanged, is a change.
         hash_expr = self.destination.hash_expression(
-            list(value_columns) + ([self.is_deleted] if deletions else [])
+            list(value_columns) + ([self.is_deleted] if flagged else [])
         )
         rank_asc = self._scd1_rank_sql(descending=False, snapshot_ref=snapshot_ref)
         rank_desc = self._scd1_rank_sql(descending=True, snapshot_ref=snapshot_ref)
@@ -1905,4 +1931,373 @@ CREATE OR REPLACE TEMP TABLE {staged} AS
 
 SELECT {counts}
 FROM {staged};
+"""
+
+    def _key_sweep_ctes(
+        self, batches: Sequence[KeySweepBatch], delivered_until: Optional[str] = None
+    ) -> str:
+        """CTEs judging stored rows against key sweeps, ending in ``flips``.
+
+        ``sweep_evidence`` holds one row per stored row and sweep stamped
+        inside the row's validity (after its start under scd1, which keeps one
+        row per key): ``_saga_present`` says whether the sweep holds the key.
+        A missing key only counts where the sweep judges the row
+        (``_saga_judged``): its scope value is at or above the oldest one in
+        the sweep, and it is not the newest version start before the sweep
+        while that start is also after the previous sweep. The last rule
+        leaves the rows of a load that may still have been reading the source
+        when the sweep did to the next sweep. With ``delivered_until`` (the
+        source's historized watermark), the source's own deliveries of a
+        missed key count as presences too (:meth:`_delivery_evidence_ctes`).
+
+        ``flips`` keeps the moments at which a row's state changes, in order,
+        starting from the stored row's own state: live to deleted on a judged
+        absence, deleted to live on a presence.
+        """
+        tgt = self.target_table_id
+        q_vf = self._q(self.valid_from)
+        q_vt = self._q(self.valid_to)
+        q_del = self._q(self.is_deleted)
+        stamp = self._q(KEY_SWEEP_STAMP_COLUMN)
+        pk_cols = self._pk_cols_sql()
+        t_pk = ", ".join(f"t.{self._q(pk)}" for pk in self.primary_key)
+        versioned = self.config.has_validity_end
+        row_end = f", t.{q_vt}" if versioned else ""
+        within = (
+            f"\n    AND (t.{q_vt} IS NULL OR s._saga_sweep_at < t.{q_vt})"
+            if versioned
+            else ""
+        )
+        null_timestamp = f"CAST(NULL AS {self.destination.type_name('timestamp')})"
+
+        ctes = [
+            f"""-- Where each stored version began.
+version_starts AS (
+  SELECT DISTINCT {q_vf} AS _saga_started_at
+  FROM {tgt}
+  WHERE NOT {q_del}
+)"""
+        ]
+        for index, batch in enumerate(batches):
+            in_range = snapshot_range_filter(
+                self.destination, stamp, list(batch.sweeps)
+            )
+            scope_min = scoped = ""
+            if batch.scope_column:
+                q_scope = self._q(batch.scope_column)
+                scope_min = f", MIN({q_scope}) AS _saga_scope_min"
+                scoped = f"\n      AND t.{q_scope} >= s._saga_scope_min"
+            previous = (
+                "TIMESTAMP "
+                f"'{self.destination.escape_string_literal(batch.previous_sweep)}'"
+                if batch.previous_sweep
+                else null_timestamp
+            )
+            ctes.append(
+                f"""keys_{index} AS (
+  SELECT DISTINCT {pk_cols}, {stamp} AS _saga_sweep_at
+  FROM {batch.key_table_id}
+  WHERE {in_range}
+),
+sweeps_{index} AS (
+  SELECT {stamp} AS _saga_sweep_at{scope_min}
+  FROM {batch.key_table_id}
+  WHERE {in_range}
+  GROUP BY {stamp}
+),
+sweep_order_{index} AS (
+  SELECT s.*,
+    COALESCE(
+      LAG(_saga_sweep_at) OVER (ORDER BY _saga_sweep_at), {previous}
+    ) AS _saga_previous_sweep_at
+  FROM sweeps_{index} s
+),
+newest_start_{index} AS (
+  SELECT s._saga_sweep_at, MAX(v._saga_started_at) AS _saga_newest_start
+  FROM sweeps_{index} s
+  INNER JOIN version_starts v ON v._saga_started_at < s._saga_sweep_at
+  GROUP BY s._saga_sweep_at
+),
+sweep_info_{index} AS (
+  SELECT o.*, n._saga_newest_start
+  FROM sweep_order_{index} o
+  LEFT JOIN newest_start_{index} n ON n._saga_sweep_at = o._saga_sweep_at
+),
+evidence_{index} AS (
+  SELECT * FROM (
+    SELECT {t_pk}, t.{q_vf}{row_end}, t.{q_del},
+      {index} AS _saga_source, s._saga_sweep_at,
+      k._saga_sweep_at IS NOT NULL AS _saga_present,
+      COALESCE(
+        NOT (
+          t.{q_vf} = s._saga_newest_start
+          AND (
+            s._saga_previous_sweep_at IS NULL
+            OR t.{q_vf} > s._saga_previous_sweep_at
+          )
+        ){scoped},
+        FALSE
+      ) AS _saga_judged
+    FROM {tgt} t
+    INNER JOIN sweep_info_{index} s
+      ON s._saga_sweep_at > t.{q_vf}{within}
+    LEFT JOIN keys_{index} k
+      ON {self._pk_join("t", "k")} AND k._saga_sweep_at = s._saga_sweep_at
+  ) AS judged
+  WHERE _saga_present OR _saga_judged
+)"""
+            )
+        union = "\n  UNION ALL\n  ".join(
+            f"SELECT * FROM evidence_{index}" for index in range(len(batches))
+        )
+        row_cols = f"{pk_cols}, {q_vf}{', ' + q_vt if versioned else ''}, {q_del}"
+        observed = "SELECT * FROM sweep_evidence"
+        ctes.append(f"sweep_evidence AS (\n  {union}\n)")
+        if delivered_until:
+            ctes.append(self._delivery_evidence_ctes(batches, delivered_until))
+            observed += "\n    UNION ALL\n    SELECT * FROM delivery_evidence"
+        ctes.append(
+            f"""-- One observation per stored row and moment; a presence outweighs an absence.
+evidence AS (
+  SELECT {row_cols}, _saga_sweep_at,
+    MAX(CASE WHEN _saga_present THEN 1 ELSE 0 END) = 1 AS _saga_present,
+    MAX(CASE WHEN _saga_judged THEN 1 ELSE 0 END) = 1 AS _saga_judged
+  FROM (
+    {observed}
+  ) AS observed
+  GROUP BY {row_cols}, _saga_sweep_at
+),
+-- Each observation with the state the row was in just before it.
+sequenced AS (
+  SELECT e.*,
+    COALESCE(
+      LAG(_saga_present) OVER (
+        PARTITION BY {pk_cols}, {q_vf} ORDER BY _saga_sweep_at
+      ),
+      NOT {q_del}
+    ) AS _saga_was_present
+  FROM evidence e
+),
+flips AS (
+  SELECT * FROM sequenced
+  WHERE _saga_present <> _saga_was_present
+)"""
+        )
+        return ",\n".join(ctes)
+
+    def _delivery_evidence_ctes(
+        self, batches: Sequence[KeySweepBatch], delivered_until: str
+    ) -> str:
+        """CTEs adding the source's own deliveries of a key as presences.
+
+        A key the source sent after a sweep missed it exists again from that
+        delivery on. When the delivery carried new values, the run that
+        historized it already opened a version there; when it carried the
+        stored ones, nothing was written, and without this the key would stay
+        deleted until a later sweep held it. Read only for stored rows a sweep
+        misses, from the first such sweep on.
+        """
+        q_vf = self._q(self.valid_from)
+        q_vt = self._q(self.valid_to)
+        q_del = self._q(self.is_deleted)
+        pk_cols = self._pk_cols_sql()
+        versioned = self.config.has_validity_end
+        row_cols = f"{pk_cols}, {q_vf}{', ' + q_vt if versioned else ''}, {q_del}"
+        a_row_cols = ", ".join(
+            f"a.{self._q(col)}"
+            for col in [
+                *self.primary_key,
+                self.valid_from,
+                *([self.valid_to] if versioned else []),
+                self.is_deleted,
+            ]
+        )
+        within = (
+            f"\n    AND (a.{q_vt} IS NULL OR d._saga_delivered_at < a.{q_vt})"
+            if versioned
+            else ""
+        )
+        first = self.destination.escape_string_literal(
+            min(batch.sweeps[0] for batch in batches)
+        )
+        until = self.destination.escape_string_literal(delivered_until)
+        delivered = and_filter(
+            self.filter_sql,
+            f"{self._snap_src} > TIMESTAMP '{first}' "
+            f"AND {self._snap_src} <= TIMESTAMP '{until}'",
+        )
+        return f"""absent_rows AS (
+  SELECT {row_cols}, MIN(_saga_sweep_at) AS _saga_first_absent
+  FROM sweep_evidence
+  WHERE NOT _saga_present
+  GROUP BY {row_cols}
+),
+deliveries AS (
+  SELECT DISTINCT {pk_cols}, {self._snap_src} AS _saga_delivered_at
+  FROM {self.scan_relation}
+  WHERE {delivered}
+),
+delivery_evidence AS (
+  SELECT {a_row_cols}, -1 AS _saga_source,
+    d._saga_delivered_at AS _saga_sweep_at,
+    TRUE AS _saga_present, FALSE AS _saga_judged
+  FROM absent_rows a
+  INNER JOIN deliveries d
+    ON {self._pk_join("a", "d")}
+    AND d._saga_delivered_at > a._saga_first_absent{within}
+)"""
+
+    def build_key_sweep_guard_sql(
+        self, batches: Sequence[KeySweepBatch], delivered_until: Optional[str] = None
+    ) -> str:
+        """Per sweep: how many live rows it judges and how many of them it deletes.
+
+        Both are counted as of that sweep, after the sweeps before it in
+        ``batches``: a key an earlier one deleted is neither judged nor
+        counted again, so a sweep gets the same numbers whether it is applied
+        alone or with others.
+
+        Returns rows of ``(sweep, judged_rows, missing_rows)``.
+        """
+        sweep = self.destination.cast_to_string("_saga_sweep_at")
+        return f"""
+WITH
+{self._key_sweep_ctes(batches, delivered_until)}
+SELECT {sweep} AS sweep,
+  COUNT(*) AS judged_rows,
+  SUM(CASE WHEN _saga_present THEN 0 ELSE 1 END) AS missing_rows
+FROM sequenced
+WHERE _saga_was_present AND _saga_judged
+GROUP BY _saga_sweep_at
+"""
+
+    def build_key_sweep_sql(
+        self,
+        value_columns: List[str],
+        batches: Sequence[KeySweepBatch],
+        delivered_until: Optional[str] = None,
+    ) -> str:
+        """Build the script applying key sweeps to the historized target.
+
+        A stored key missing from a sweep that judges it is deleted at that
+        sweep; a deleted key a later sweep holds again is live from that
+        sweep, with the values it was last seen with. Under scd2 each change
+        of state is a new row dated at the sweep (a deletion marker, or the
+        reopened version) and the stored row is closed at the first one;
+        under scd1 the key's row takes the state it ends in.
+
+        The outcome depends only on the target's rows and the sweeps, so
+        applying the same sweeps again writes nothing: a closed row no longer
+        spans the sweep that closed it, and the rows written agree with every
+        sweep after their start. The changes are staged because the statement
+        applying them and the final count both read them; one MERGE applies
+        them, so a stored row is never left open beside the rows replacing it.
+
+        Ends by selecting the number of rows written as live and as deleted.
+
+        Args:
+            value_columns: Non-PK columns carried into the target.
+            batches: The sweeps to apply, per ``deletion_keys`` entry.
+        """
+        tgt = self.target_table_id
+        staged = KEY_SWEEP_STAGING_TABLE
+        q_vf = self._q(self.valid_from)
+        q_vt = self._q(self.valid_to)
+        q_del = self._q(self.is_deleted)
+        pk_cols = self._pk_cols_sql()
+        counts = f"""SELECT
+  SUM(CASE WHEN _saga_flip_deleted THEN 0 ELSE 1 END) AS new_or_changed_rows,
+  SUM(CASE WHEN _saga_flip_deleted THEN 1 ELSE 0 END) AS deleted_rows
+FROM {staged};"""
+        header = "-- Key sweeps: deletions and reappearances read from deletion_keys\n"
+
+        if not self.config.has_validity_end:
+            return f"""
+{header}
+CREATE OR REPLACE TEMP TABLE {staged} AS
+WITH
+{self._key_sweep_ctes(batches, delivered_until)}
+SELECT {pk_cols}, _saga_sweep_at AS _saga_flip_at,
+  NOT _saga_present AS _saga_flip_deleted
+FROM (
+  SELECT f.*,
+    ROW_NUMBER() OVER (
+      PARTITION BY {pk_cols} ORDER BY _saga_sweep_at DESC
+    ) AS _saga_flip_rn
+  FROM flips f
+) AS ranked
+WHERE _saga_flip_rn = 1;
+
+MERGE INTO {tgt} t
+USING {staged} n
+ON {self._pk_join("t", "n")}
+WHEN MATCHED THEN
+  UPDATE SET {q_vf} = n._saga_flip_at, {q_del} = n._saga_flip_deleted;
+
+{counts}
+"""
+
+        data_cols = list(self.primary_key) + list(value_columns)
+        carried = ", ".join(f"r.{self._q(col)}" for col in data_cols)
+        all_cols = self._all_columns_sql(value_columns)
+        inserted = ", ".join(
+            f"n.{self._q(col)}"
+            for col in [*data_cols, self.valid_from, self.valid_to, self.is_deleted]
+        )
+        return f"""
+{header}
+CREATE OR REPLACE TEMP TABLE {staged} AS
+WITH
+{self._key_sweep_ctes(batches, delivered_until)}
+SELECT {pk_cols}, {q_vf} AS _saga_row_from, _saga_sweep_at AS _saga_flip_at,
+  COALESCE(
+    LEAD(_saga_sweep_at) OVER (
+      PARTITION BY {pk_cols}, {q_vf} ORDER BY _saga_sweep_at
+    ),
+    {q_vt}
+  ) AS _saga_flip_to,
+  NOT _saga_present AS _saga_flip_deleted
+FROM flips;
+
+-- One statement writes each change of state as its own row, carrying the
+-- stored row's values, and closes the stored row at its first one. A change
+-- two stored rows of a key both stage is written once, and one the target
+-- already holds is not written again.
+MERGE INTO {tgt} t
+USING (
+  SELECT {carried}, n._saga_flip_at AS {q_vf}, n._saga_flip_to AS {q_vt},
+    n._saga_flip_deleted AS {q_del},
+    n._saga_flip_at AS _saga_match_from, FALSE AS _saga_closes
+  FROM (
+    SELECT s.*,
+      ROW_NUMBER() OVER (
+        PARTITION BY {pk_cols}, _saga_flip_at ORDER BY _saga_row_from
+      ) AS _saga_flip_rn
+    FROM {staged} s
+  ) n
+  INNER JOIN {tgt} r
+    ON {self._pk_join("r", "n")} AND r.{q_vf} = n._saga_row_from
+  WHERE n._saga_flip_rn = 1 AND NOT EXISTS (
+    SELECT 1 FROM {tgt} x
+    WHERE {self._pk_join("x", "n")} AND x.{q_vf} = n._saga_flip_at
+  )
+  UNION ALL
+  SELECT {carried}, r.{q_vf}, c._saga_closed_at AS {q_vt}, r.{q_del},
+    r.{q_vf} AS _saga_match_from, TRUE AS _saga_closes
+  FROM (
+    SELECT {pk_cols}, _saga_row_from, MIN(_saga_flip_at) AS _saga_closed_at
+    FROM {staged}
+    GROUP BY {pk_cols}, _saga_row_from
+  ) c
+  INNER JOIN {tgt} r
+    ON {self._pk_join("r", "c")} AND r.{q_vf} = c._saga_row_from
+) n
+ON {self._pk_join("t", "n")} AND t.{q_vf} = n._saga_match_from
+WHEN MATCHED AND n._saga_closes THEN
+  UPDATE SET {q_vt} = n.{q_vt}
+WHEN NOT MATCHED AND NOT n._saga_closes THEN
+  INSERT ({all_cols})
+  VALUES ({inserted});
+
+{counts}
 """

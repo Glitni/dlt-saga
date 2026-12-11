@@ -33,6 +33,8 @@ DELIVERIES = ("full", "incremental")
 # type.
 JSON_COLUMN_TYPES = ("text", "bigint", "double", "bool", "timestamp", "date", "json")
 _JSON_COLUMN_KEYS = {"column", "path", "data_type"}
+_DELETION_KEY_KEYS = {"pipeline", "scope", "max_deleted_fraction"}
+_DELETION_SCOPE_KEYS = {"column"}
 
 
 @dataclass(frozen=True)
@@ -136,6 +138,92 @@ def _parse_json_column(name: str, entry: Any, label: str) -> JsonColumn:
             f"got '{data_type}'"
         )
     return JsonColumn(name=name, column=column, path=path, data_type=data_type)
+
+
+@dataclass(frozen=True)
+class DeletionKeySource:
+    """One ``historize.deletion_keys`` entry: a pipeline whose loads are key sweeps."""
+
+    pipeline: str
+    scope_column: Optional[str] = None
+    max_deleted_fraction: Optional[float] = None
+
+
+def parse_deletion_keys(raw: Any) -> Tuple[DeletionKeySource, ...]:
+    """Parse and validate the ``historize.deletion_keys`` list.
+
+    Raises:
+        ValueError: Malformed entry, unknown key, or a pipeline listed twice.
+    """
+    if raw is None:
+        return ()
+    if not isinstance(raw, list) or not raw:
+        raise ValueError(
+            "historize.deletion_keys must be a non-empty list of "
+            "{pipeline, scope, max_deleted_fraction} entries, got "
+            f"{type(raw).__name__ if not isinstance(raw, list) else 'an empty list'}"
+        )
+    sources: List[DeletionKeySource] = []
+    seen: set = set()
+    for index, entry in enumerate(raw):
+        source = _parse_deletion_key_source(entry, f"historize.deletion_keys[{index}]")
+        if source.pipeline in seen:
+            raise ValueError(
+                f"historize.deletion_keys lists pipeline '{source.pipeline}' more "
+                f"than once"
+            )
+        seen.add(source.pipeline)
+        sources.append(source)
+    return tuple(sources)
+
+
+def _parse_deletion_key_source(entry: Any, label: str) -> DeletionKeySource:
+    if not isinstance(entry, dict):
+        raise ValueError(
+            f"{label}: must be a mapping with 'pipeline' (and optionally 'scope', "
+            f"'max_deleted_fraction'), got {type(entry).__name__}"
+        )
+    unknown = sorted(set(entry) - _DELETION_KEY_KEYS)
+    if unknown:
+        raise ValueError(
+            f"{label}: unknown key(s) {unknown}. Valid: {sorted(_DELETION_KEY_KEYS)}"
+        )
+    pipeline = entry.get("pipeline")
+    if not isinstance(pipeline, str) or not pipeline.strip():
+        raise ValueError(
+            f"{label}: 'pipeline' is required — the name of the pipeline whose "
+            f"loads each hold the complete list of keys"
+        )
+    scope_column = None
+    scope = entry.get("scope")
+    if scope is not None:
+        if not isinstance(scope, dict) or set(scope) != _DELETION_SCOPE_KEYS:
+            raise ValueError(
+                f"{label}: 'scope' must be a mapping with exactly the key "
+                f"'column', got {scope!r}"
+            )
+        scope_column = scope["column"]
+        if not isinstance(scope_column, str) or not _SQL_IDENT.match(scope_column):
+            raise ValueError(
+                f"{label}: scope.column must be a valid SQL identifier, got "
+                f"{scope_column!r}"
+            )
+    fraction = entry.get("max_deleted_fraction")
+    if fraction is not None:
+        is_number = isinstance(fraction, (int, float)) and not isinstance(
+            fraction, bool
+        )
+        if not is_number or not 0 < fraction < 1:
+            raise ValueError(
+                f"{label}: max_deleted_fraction must be a number above 0 and "
+                f"below 1, got {fraction!r}"
+            )
+        fraction = float(fraction)
+    return DeletionKeySource(
+        pipeline=pipeline.strip(),
+        scope_column=scope_column,
+        max_deleted_fraction=fraction,
+    )
 
 
 @dataclass
@@ -482,6 +570,32 @@ class HistorizeConfig:
         },
     )
 
+    deletion_keys: Optional[List[Dict[str, Any]]] = field(
+        default=None,
+        metadata={
+            "description": (
+                "delivery: incremental only. Deletion tracking for a source that "
+                "doesn't say what it deleted: a list of pipelines whose loads "
+                "are key sweeps, each load holding every key that exists in the "
+                "source (or, with scope, every key in a window). A stored key "
+                "missing from a sweep gets a deletion marker dated at the sweep "
+                "(strategy: scd1 flags its row); one that is back in a later "
+                "sweep is reopened with its last-seen values. Each entry: "
+                "'pipeline' (required; its table carries this table's "
+                "primary_key columns, loaded with write_disposition append or "
+                "replace, one load per sweep), 'scope: {column}' for a sweep "
+                "covering only recent records (the key table carries the column "
+                "too, and a stored version is judged only when its own value is "
+                "at or above the oldest one in the sweep; use a column that "
+                "never decreases per record, such as a created or modified "
+                "timestamp), and 'max_deleted_fraction' (above 0, below 1; off "
+                "by default) to fail the run before writing when a sweep would "
+                "delete more than that share of the keys it judges. Requires "
+                "snapshot_column to be the load time (arrival_column)."
+            )
+        },
+    )
+
     detect_failed_casts: bool = field(
         default=False,
         metadata={
@@ -674,6 +788,7 @@ class HistorizeConfig:
             if isinstance(getattr(self, attr), str):
                 setattr(self, attr, [getattr(self, attr)])
         self._validate_choices()
+        self._deletion_key_specs = parse_deletion_keys(self.deletion_keys)
         # Delivery first: an option it rules out shouldn't get a strategy
         # error suggesting a fix that delivery then rejects.
         self._validate_delivery_options()
@@ -702,11 +817,26 @@ class HistorizeConfig:
         )
         self._validate_exclude_columns()
         self._validate_json_document_columns()
+        self._validate_deletion_keys()
 
     @property
     def json_column_specs(self) -> Tuple[JsonColumn, ...]:
         """The parsed ``json_columns`` entries, in config order."""
         return self._json_column_specs
+
+    @property
+    def deletion_key_specs(self) -> Tuple[DeletionKeySource, ...]:
+        """The parsed ``deletion_keys`` entries, in config order."""
+        return self._deletion_key_specs
+
+    @property
+    def emits_is_deleted(self) -> bool:
+        """Whether the historized table carries the deleted flag."""
+        return (
+            self.has_validity_end
+            or bool(self.track_deletions)
+            or bool(self._deletion_key_specs)
+        )
 
     @property
     def is_full_delivery(self) -> bool:
@@ -817,7 +947,52 @@ class HistorizeConfig:
                     f"historize.{key} is not supported with delivery: incremental "
                     f"— each snapshot holds only the records sent in it, so a "
                     f"record's absence says nothing. Remove it, or use delivery: "
-                    f"full if every snapshot is a complete copy of the source."
+                    f"full if every snapshot is a complete copy of the source. To "
+                    f"track deletions on an incremental source, list a pipeline "
+                    f"that loads its keys under historize.deletion_keys."
+                )
+
+    def _validate_deletion_keys(self) -> None:
+        """Reject ``deletion_keys`` where a key sweep can't be applied."""
+        if not self._deletion_key_specs:
+            return
+        if self.is_insert_only:
+            raise ValueError(
+                "historize.deletion_keys is not supported with strategy: "
+                "insert_only — a stored key is never compared or updated. Remove "
+                "it, or use another strategy."
+            )
+        if self.is_full_delivery:
+            raise ValueError(
+                "historize.deletion_keys only applies to delivery: incremental — "
+                "under delivery: full every snapshot is already a complete copy "
+                "of the source, and track_deletions reads deletions from it. "
+                "Remove deletion_keys, or set delivery: incremental."
+            )
+        if self.snapshot_column.lower() != self.arrival_column.lower():
+            raise ValueError(
+                "historize.deletion_keys requires snapshot_column to be the load "
+                f"time (arrival_column, '{self.arrival_column}'): a sweep is dated "
+                "by when it was loaded, and versions dated by another clock "
+                f"('{self.snapshot_column}') can't be ordered against it."
+            )
+        carried_out = {c.lower() for c in self.exclude_columns}
+        for source in self._deletion_key_specs:
+            column = source.scope_column
+            if column is None:
+                continue
+            if column.lower() == self.snapshot_column.lower():
+                raise ValueError(
+                    f"historize.deletion_keys: scope.column '{column}' is "
+                    "snapshot_column, which says when a row was loaded, not "
+                    "which records a sweep covers. Use a column of the record "
+                    "itself, such as its created or modified timestamp."
+                )
+            if column.lower() in carried_out:
+                raise ValueError(
+                    f"historize.deletion_keys: scope.column '{column}' is listed "
+                    "in exclude_columns, and a sweep is compared with the stored "
+                    "version's value. Remove it from exclude_columns."
                 )
 
     def _validate_strategy_options(self) -> None:
@@ -845,19 +1020,24 @@ class HistorizeConfig:
                 "snapshot_column) or a non-empty list."
             )
         tracks_deletions = self.track_deletions is True
-        if tracks_deletions and self.order_by:
+        flags_deletions = tracks_deletions or bool(self._deletion_key_specs)
+        if flags_deletions and self.order_by:
             snapshot = self.snapshot_column.lower()
             if self.order_by[0].lower() != snapshot:
                 suggested = [self.snapshot_column] + [
                     col for col in self.order_by if col.lower() != snapshot
                 ]
+                switch = (
+                    "set track_deletions: false"
+                    if tracks_deletions
+                    else "remove deletion_keys"
+                )
                 raise ValueError(
                     "historize.order_by must start with snapshot_column when "
                     "strategy: scd1 tracks deletions — a deletion happens at a "
                     "snapshot and has no values for other ranking columns, so "
                     "they can only break ties within one snapshot. Use "
-                    f"order_by: [{', '.join(suggested)}], or set "
-                    "track_deletions: false."
+                    f"order_by: [{', '.join(suggested)}], or {switch}."
                 )
         unsupported = {
             "merge_key": (
@@ -883,9 +1063,9 @@ class HistorizeConfig:
             "is_deleted_column": (
                 self.is_deleted_column
                 != self.__dataclass_fields__["is_deleted_column"].default
-                and not tracks_deletions,
-                "an scd1 table only has it with track_deletions: true. Set "
-                "that, or remove it.",
+                and not flags_deletions,
+                "an scd1 table only has it with track_deletions: true or "
+                "deletion_keys. Set one of them, or remove it.",
             ),
         }
         for key, (is_set, reason) in unsupported.items():
