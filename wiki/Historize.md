@@ -309,7 +309,7 @@ historize:
 | `table_name` | `historize:` | — | Explicit name for the historized output table (overrides the auto-generated name). Legacy alias: `output_table` |
 | `table_suffix` | `historize:` | `_historized` | Suffix appended to the source table name when `table_name` is not set. Legacy alias: `output_table_suffix` |
 | `filters` | `historize:` | — | Declarative row filter applied only during historize — see [Filtering the source](#filtering-the-source) |
-| `json_columns` | `historize:` | — | Typed columns extracted from a JSON source column (`{column, path, data_type}` per output name) — see [Columns from a JSON source column](#columns-from-a-json-source-column) |
+| `json_columns` | `historize:` | — | Typed columns extracted from a JSON source column (`{column, path, data_type, when}` per output name) — see [Columns from a JSON source column](#columns-from-a-json-source-column) |
 | `detect_failed_casts` | `historize:` | `false` | Warn about `json_columns` values that are present but don't convert to their `data_type`. Reads the JSON columns of the processed rows a second time |
 | `description` | `historize:` | inherited | Table description for the historized table (overrides top-level `description`) — see [Descriptions & classification](#descriptions--classification) |
 | `classification` | `historize:` | inherited | Table classification for the historized table (overrides top-level `classification`) |
@@ -552,6 +552,7 @@ Each entry maps an output column name to:
 | `column` | required | Source column holding the JSON: a JSON-typed column, or a string containing JSON |
 | `path` | required | Keys from the root to the value, as a dotted string (`meta.tenant`) or a list (`[meta, tenant]`). Parsed the same way as a filter's `path`; a key that isn't a plain identifier (`content-type`, `zip code`) is quoted for the destination, and a key containing a `.` needs the list form (`[headers, "a.b"]`). In the list form an item may be a selector that picks an element of an array (see [below](#picking-an-element-of-an-array)) |
 | `data_type` | `text` | `text`, `bigint`, `double`, `bool`, `timestamp`, `date` or `json` |
+| `when` | | One condition, or a list of them, on the source row: the value is read only on rows where all of them hold (see [below](#reading-a-value-only-on-some-rows)) |
 
 **`text` is the value as text, whatever it is**: a scalar unquoted (`hi`, `5`, `true`), an object or array as its JSON text. The other scalar types convert that text, so an object under `bigint` is a failed conversion (`NULL`, reported with `detect_failed_casts` — see below). **`json` keeps the value as a JSON document** — object, array or scalar — in the destination's JSON type: `JSON` on BigQuery and DuckDB, `STRING` on Databricks — where it is the same as `text`: an object or array is its JSON text, but a scalar at the path is unquoted (`x`, not `"x"`), so parse the column only where the path leads to a document. Use it to carry a sub-document as its own column, typically with the envelope in [`exclude_columns`](#leaving-columns-out) so that change detection sees only that part of the payload:
 
@@ -608,6 +609,38 @@ historize:
 ```
 
 Entries that select the same element (the same column and the same path up to and including the selector) share one search of the array per row, so reading many fields of one element costs little more than reading one. Each distinct selector is its own search. A selector is otherwise a `json_columns` entry like any other, including that changing it requires a full refresh.
+
+### Reading a value only on some rows
+
+A JSON column often holds a different kind of record from row to row: one object at a fixed place, whose keys depend on what the row is. A key path reads every row that has the key, whatever kind of row it is, so two kinds sharing a key name end up in one column. `when` restricts an entry to the rows it is meant for: the value is read where the condition holds, and the column is `NULL` on every other row.
+
+```yaml
+historize:
+  json_columns:
+    order_total:
+      column: payload
+      path: data.total
+      data_type: bigint
+      when:
+        column: event_type
+        value: order
+    refund_reason:
+      column: payload
+      path: data.reason
+      when:
+        - column: payload
+          path: schema
+          op: matches
+          value: "^vendor/refund/"
+        - column: source_system
+          value: shop
+```
+
+- **A condition is a [filter](Configuration#row-filters)**: `column`, an optional `path`, `op` (default `eq`) and `value`, with the same operators and the same comparison rules. A list of conditions holds when all of them do.
+- **It reads the source's own columns**, not another `json_columns` entry. To test a value inside a JSON column, give the condition a `path`.
+- **The row is still historized.** Only this column is `NULL` on a row the condition leaves out; use `historize.filters` to leave rows out.
+- **A row the condition leaves out is not a failed conversion**, so `detect_failed_casts` reports only values on the rows the entry reads.
+- **Changing `when` requires a full refresh**, like changing the entry's `column`, `path` or `data_type`.
 
 **They are added columns.** The derived columns come after the source's own, and the JSON column itself is still carried into the historized table, so fields you haven't extracted stay available in the history. Adding one later is a schema change on the historized table (see below). If the extracted fields are all you need, list the JSON column in [`exclude_columns`](#leaving-columns-out) — the derived columns still read it from the source.
 
@@ -810,7 +843,7 @@ Notes:
 saga historize --full-refresh --select "filesystem__snapshots__companies"
 ```
 
-Historize detects config changes via a fingerprint stored in `_saga_historize_log` and prompts for a full refresh when any of these changes: `primary_key`, `snapshot_column`, `strategy`, `order_by`, `delivery` (`scd2` only), `track_columns`, `ignore_columns`, `exclude_columns`, `track_deletions`, `merge_key`, `filters`, a `json_columns` entry's `column`, `path` or `data_type` (adding or removing an entry is a [schema change](#schema-changes)), `table_format`, or the output column names (`valid_from_column`, `valid_to_column`, `is_deleted_column`).
+Historize detects config changes via a fingerprint stored in `_saga_historize_log` and prompts for a full refresh when any of these changes: `primary_key`, `snapshot_column`, `strategy`, `order_by`, `delivery` (`scd2` only), `track_columns`, `ignore_columns`, `exclude_columns`, `track_deletions`, `merge_key`, `filters`, a `json_columns` entry's `column`, `path`, `data_type` or `when` (adding or removing an entry is a [schema change](#schema-changes)), `table_format`, or the output column names (`valid_from_column`, `valid_to_column`, `is_deleted_column`).
 
 One kind of edit is exempt: **narrowing change detection**, i.e. adding a column to `ignore_columns` or `exclude_columns`, or dropping one from `track_columns`. Versions already written were real changes at the time and stay correct, and the hash is recomputed on every run, so the edit simply applies from the next run on and is logged at info level. Widening detection again (removing a column from `ignore_columns` or `exclude_columns`, adding one to `track_columns`) still prompts, since history before the edit has no versions for that column.
 

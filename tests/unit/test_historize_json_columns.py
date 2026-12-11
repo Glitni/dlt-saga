@@ -688,3 +688,141 @@ class TestPseudoColumns:
             _config(snapshot_column="_PARTITIONTIME"), pseudo={"_PARTITIONTIME"}
         )
         runner._validate_json_columns_on_destination()
+
+
+# ---------------------------------------------------------------------------
+# Conditional entries (when)
+# ---------------------------------------------------------------------------
+
+_ORDER = {"column": "event_name", "value": "order"}
+_AMOUNT = {"column": "payload", "path": "amount", "data_type": "bigint"}
+
+
+@pytest.mark.unit
+class TestWhen:
+    def test_unset_is_no_condition(self):
+        (spec,) = _config(json_columns={"amount": _AMOUNT}).json_column_specs
+        assert spec.when == ()
+
+    def test_mapping_and_list_parse_alike(self):
+        (single,) = _config(
+            json_columns={"amount": {**_AMOUNT, "when": _ORDER}}
+        ).json_column_specs
+        (listed,) = _config(
+            json_columns={"amount": {**_AMOUNT, "when": [_ORDER]}}
+        ).json_column_specs
+        assert single == listed
+        (condition,) = single.when
+        assert (condition.column, condition.op, condition.value) == (
+            "event_name",
+            "eq",
+            "order",
+        )
+
+    @pytest.mark.parametrize(
+        "when, match",
+        [
+            ("event_name", "must be a list of mappings"),
+            ([], "at least one condition"),
+            ({"value": "order"}, "'column' is required"),
+            ({"column": "event_name", "op": "like", "value": "o"}, "unknown op"),
+            ({"column": "event_name"}, "requires 'value'"),
+            ({"column": "tenant", "value": "t1"}, "which is a json_columns entry"),
+        ],
+    )
+    def test_rejected(self, when, match):
+        with pytest.raises(ValueError, match=match):
+            _config(
+                json_columns={
+                    "amount": {**_AMOUNT, "when": when},
+                    "tenant": {"column": "payload", "path": "tenant"},
+                }
+            )
+
+    def test_error_names_the_entry(self):
+        with pytest.raises(ValueError, match=r"historize\.json_columns\.amount\.when"):
+            _config(json_columns={"amount": {**_AMOUNT, "when": {"value": "order"}}})
+
+    def test_entry_without_a_condition_keeps_its_fingerprint(self):
+        """Tables historized before the key existed see no config change."""
+        decoded = _decoded(_config(json_columns={"amount": _AMOUNT}))
+        assert decoded["json_columns"] == {"amount": ["payload", ["amount"], "bigint"]}
+
+    def test_spelled_out_default_is_not_a_change(self):
+        short = _config(json_columns={"amount": {**_AMOUNT, "when": _ORDER}})
+        explicit = _config(
+            json_columns={"amount": {**_AMOUNT, "when": [{**_ORDER, "op": "eq"}]}}
+        )
+        assert _decoded(short) == _decoded(explicit)
+
+    @pytest.mark.parametrize(
+        "before, after",
+        [
+            (None, _ORDER),
+            (_ORDER, None),
+            (_ORDER, {"column": "event_name", "value": "refund"}),
+            (_ORDER, [_ORDER, {"column": "payload", "path": "v", "value": 2}]),
+        ],
+    )
+    def test_changing_the_condition_blocks(self, before, after):
+        """The stored column would change meaning under one name."""
+
+        def entry(when):
+            return {"amount": {**_AMOUNT, "when": when} if when else _AMOUNT}
+
+        manager = HistorizeStateManager.__new__(HistorizeStateManager)
+        changes = manager.fingerprint_changes(
+            _state_for(_config(json_columns=entry(before))),
+            _config(json_columns=entry(after)),
+        )
+        assert changes.blocking == ["json_columns"]
+
+    def test_value_is_read_only_where_the_condition_holds(self):
+        dest = _stub_destination()
+        dest.render_filter.side_effect = lambda specs: " AND ".join(
+            f"COND({spec.column})" for spec in specs
+        )
+        specs = _config(
+            json_columns={
+                "amount": {
+                    **_AMOUNT,
+                    "when": [_ORDER, {"column": "payload", "path": "v", "value": 2}],
+                },
+                "note": {"column": "payload", "path": "note", "when": _ORDER},
+                "identity": {
+                    "column": "payload",
+                    "path": "identity",
+                    "data_type": "json",
+                    "when": _ORDER,
+                },
+                "user_id": {"column": "payload", "path": "user_id"},
+            }
+        ).json_column_specs
+        relation = build_source_relation(dest, "proj.ds.src", specs, _TYPES)
+        assert (
+            "SAFE(CASE WHEN COND(event_name) AND COND(payload) THEN "
+            "TEXT(`payload`, amount, STRING) END AS bigint) AS `amount`"
+        ) in relation
+        assert (
+            "CASE WHEN COND(event_name) THEN DOC(`payload`, identity, STRING) END "
+            "AS `identity`"
+        ) in relation
+        assert "SAFE(TEXT(`payload`, user_id, STRING) AS text) AS `user_id`" in relation
+
+    def test_failed_cast_check_skips_rows_the_condition_excludes(self):
+        dest = _stub_destination()
+        dest.render_filter.side_effect = lambda specs: "COND"
+        builder = _builder(
+            _config(
+                json_columns={"amount": {**_AMOUNT, "when": _ORDER}},
+                detect_failed_casts=True,
+            ),
+            dest,
+        )
+        assert builder.failed_cast_checks() == [
+            (
+                "amount",
+                "(CASE WHEN COND THEN TEXT(`payload`, amount, STRING) END IS NOT NULL "
+                "AND `amount` IS NULL)",
+            )
+        ]
