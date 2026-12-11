@@ -186,13 +186,25 @@ def json_column_text(
     available where the expression is used (see :func:`selected_elements`).
     """
     column_sql, path = _json_column_source(destination, spec, elements)
-    return destination.json_path_expression(
-        column_sql,
-        path,
-        lambda value_sql, keys: destination.json_extract_text(
-            value_sql, keys, column_type
+    return _where_condition_holds(
+        destination,
+        spec,
+        destination.json_path_expression(
+            column_sql,
+            path,
+            lambda value_sql, keys: destination.json_extract_text(
+                value_sql, keys, column_type
+            ),
         ),
     )
+
+
+def _where_condition_holds(destination: Any, spec: JsonColumn, value_sql: str) -> str:
+    """``value_sql`` on the rows the entry's ``when`` admits, NULL on the rest."""
+    if not spec.when:
+        return value_sql
+    condition = destination.render_filter(list(spec.when))
+    return f"CASE WHEN {condition} THEN {value_sql} END"
 
 
 def json_column_expression(
@@ -208,11 +220,15 @@ def json_column_expression(
     """
     if spec.is_document:
         column_sql, path = _json_column_source(destination, spec, elements)
-        return destination.json_path_expression(
-            column_sql,
-            path,
-            lambda value_sql, keys: destination.json_extract_document(
-                value_sql, keys, column_type
+        return _where_condition_holds(
+            destination,
+            spec,
+            destination.json_path_expression(
+                column_sql,
+                path,
+                lambda value_sql, keys: destination.json_extract_document(
+                    value_sql, keys, column_type
+                ),
             ),
         )
     return destination.safe_cast(

@@ -349,7 +349,7 @@ class HistorizeStateManager:
         a rebuild is not the framework's call.
 
         ``json_columns`` blocks only when an entry kept across the edit was
-        redefined (another column, path or type): the stored column would
+        redefined (another column, path, type or condition): the stored column would
         otherwise change meaning mid-history under one name. Adding or
         removing an entry is schema evolution, reconciled on the target.
         """

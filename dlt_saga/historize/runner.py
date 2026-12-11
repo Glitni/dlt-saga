@@ -1009,8 +1009,9 @@ class HistorizeRunner:
         """Refuse ``json_columns`` that don't fit the source table.
 
         Each must read a column of the table itself — not another derived one,
-        which the relation computes alongside — and its output name must not
-        shadow one of the table's columns.
+        which the relation computes alongside — as must its ``when``
+        conditions, and its output name must not shadow one of the table's
+        columns.
         """
         table_columns = {col.lower() for col in self._table_columns()}
         problems = []
@@ -1025,6 +1026,12 @@ class HistorizeRunner:
                     f"  - '{spec.name}' reads column '{spec.column}', which is "
                     f"not a column of the source"
                 )
+            problems += [
+                f"  - '{spec.name}' has a 'when' on column '{condition.column}', "
+                f"which is not a column of the source"
+                for condition in spec.when
+                if condition.column.lower() not in table_columns
+            ]
         if not problems:
             return
         lines = [

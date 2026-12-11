@@ -11,6 +11,7 @@ from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional, Tuple
 
 from dlt_saga.utility.filters import (
+    FilterSpec,
     JsonPath,
     json_path_definition,
     parse_filters,
@@ -32,7 +33,7 @@ DELIVERIES = ("full", "incremental")
 # it); ``json`` keeps the value as a JSON document in the destination's JSON
 # type.
 JSON_COLUMN_TYPES = ("text", "bigint", "double", "bool", "timestamp", "date", "json")
-_JSON_COLUMN_KEYS = {"column", "path", "data_type"}
+_JSON_COLUMN_KEYS = {"column", "path", "data_type", "when"}
 
 
 @dataclass(frozen=True)
@@ -43,6 +44,9 @@ class JsonColumn:
     column: str
     path: JsonPath
     data_type: str = "text"
+    # Conditions on the source row, all of which must hold for the value to
+    # be read; the column is NULL on any other row.
+    when: Tuple[FilterSpec, ...] = ()
 
     @property
     def is_document(self) -> bool:
@@ -57,9 +61,14 @@ class JsonColumn:
         """What the entry reads and converts, with defaults spelled out.
 
         The config fingerprint stores it per output name, so redefining an
-        entry is told apart from adding or removing one.
+        entry is told apart from adding or removing one. ``when`` is listed
+        only when set, so an entry without one is stored as it was before the
+        key existed.
         """
-        return [self.column, json_path_definition(self.path), self.data_type]
+        definition = [self.column, json_path_definition(self.path), self.data_type]
+        if self.when:
+            definition.append([condition.definition() for condition in self.when])
+        return definition
 
 
 def parse_json_columns(
@@ -68,20 +77,21 @@ def parse_json_columns(
     """Parse and validate the ``historize.json_columns`` mapping.
 
     Args:
-        raw: The mapping from YAML (output name → ``{column, path, data_type}``).
+        raw: The mapping from YAML (output name →
+            ``{column, path, data_type, when}``).
         reserved: Lower-cased names an output column may not take, beyond the
             framework's system columns.
 
     Raises:
-        ValueError: Malformed entry, unknown key or type, or a duplicate or
-            reserved output name.
+        ValueError: Malformed entry, unknown key or type, a duplicate or
+            reserved output name, or a ``when`` reading another entry.
     """
     if raw is None:
         return ()
     if not isinstance(raw, dict):
         raise ValueError(
             "historize.json_columns must be a mapping of output column name to "
-            f"{{column, path, data_type}}, got {type(raw).__name__}"
+            f"{{column, path, data_type, when}}, got {type(raw).__name__}"
         )
     taken = {c.lower() for c in HISTORIZE_SYSTEM_COLUMNS | {SNAPSHOT_ALIAS}}
     taken |= reserved or set()
@@ -103,6 +113,15 @@ def parse_json_columns(
             )
         seen[name.lower()] = name
         specs.append(_parse_json_column(name, entry, label))
+    for spec in specs:
+        for condition in spec.when:
+            if condition.column.lower() in seen:
+                raise ValueError(
+                    f"historize.json_columns.{spec.name}: 'when' reads "
+                    f"'{condition.column}', which is a json_columns entry. A "
+                    f"condition reads a column of the source; give it a 'path' "
+                    f"to read a value inside a JSON column"
+                )
     return tuple(specs)
 
 
@@ -110,7 +129,7 @@ def _parse_json_column(name: str, entry: Any, label: str) -> JsonColumn:
     if not isinstance(entry, dict):
         raise ValueError(
             f"{label}: must be a mapping with 'column', 'path' (and optionally "
-            f"'data_type'), got {type(entry).__name__}"
+            f"'data_type', 'when'), got {type(entry).__name__}"
         )
     unknown = sorted(set(entry) - _JSON_COLUMN_KEYS)
     if unknown:
@@ -135,7 +154,28 @@ def _parse_json_column(name: str, entry: Any, label: str) -> JsonColumn:
             f"{label}: data_type must be one of {', '.join(JSON_COLUMN_TYPES)}, "
             f"got '{data_type}'"
         )
-    return JsonColumn(name=name, column=column, path=path, data_type=data_type)
+    return JsonColumn(
+        name=name,
+        column=column,
+        path=path,
+        data_type=data_type,
+        when=_parse_when(entry.get("when"), label),
+    )
+
+
+def _parse_when(raw: Any, label: str) -> Tuple[FilterSpec, ...]:
+    """Parse an entry's ``when``: one filter mapping, or a list of them."""
+    if raw is None:
+        return ()
+    conditions = parse_filters(
+        [raw] if isinstance(raw, dict) else raw, context=f"{label}.when"
+    )
+    if not conditions:
+        raise ValueError(
+            f"{label}: 'when' must hold at least one condition "
+            f"({{column, path, op, value}}, as in filters)"
+        )
+    return tuple(conditions)
 
 
 @dataclass
@@ -587,7 +627,7 @@ class HistorizeConfig:
         metadata={
             "description": (
                 "Typed columns extracted from a JSON column of the source, keyed "
-                "by output column name: {column, path, data_type}. 'column' "
+                "by output column name: {column, path, data_type, when}. 'column' "
                 "and 'path' (dotted string or list, as in filters) are required; "
                 "'data_type' defaults to text. A path in list form may hold a "
                 "selector ({path, op, value}) in place of a key: it picks the "
@@ -606,9 +646,13 @@ class HistorizeConfig:
                 "cluster column, or compared by a filter without a path. A "
                 "missing path, JSON null, or a value that doesn't convert "
                 "yields NULL; values that fail to convert are warned about. "
+                "'when' (optional) is one filter mapping or a list of them "
+                "({column, path, op, value}, as in filters, AND-joined) read "
+                "from the source's own columns: the value is extracted only on "
+                "rows where every condition holds, and is NULL on the rest. "
                 "Adding or removing an entry is a schema change on the "
-                "historized table; redefining an existing entry (column, path "
-                "or data_type) requires a full refresh."
+                "historized table; redefining an existing entry (column, path, "
+                "data_type or when) requires a full refresh."
             ),
             "$ref": "dlt_common.json#/$defs/json_column",
         },

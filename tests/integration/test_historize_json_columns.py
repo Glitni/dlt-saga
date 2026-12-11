@@ -776,3 +776,122 @@ class TestConfigChange:
             )
         assert stats["mode"] == "partial_refresh"
         assert not [r for r in caplog.records if "'amount'" in r.getMessage()]
+
+
+def _typed(event_type, amount):
+    return {"type": event_type, "amount": amount}
+
+
+WHEN_COLUMNS = {
+    "order_amount": {
+        "column": "payload",
+        "path": "amount",
+        "data_type": "bigint",
+        "when": {"column": "payload", "path": "type", "value": "order"},
+    },
+    "refund_amount": {
+        "column": "payload",
+        "path": "amount",
+        "data_type": "bigint",
+        "when": [
+            {"column": "payload", "path": "type", "value": "refund"},
+            {"column": "landing_offset", "op": "in", "value": [2, 3]},
+        ],
+    },
+}
+
+
+@pytest.mark.integration
+class TestWhen:
+    """An entry with ``when`` is read only on the rows its conditions admit."""
+
+    @pytest.mark.parametrize("source_table", [SOURCE_TABLE, JSON_SOURCE_TABLE])
+    def test_value_only_where_every_condition_holds(self, dest, source_table):
+        _insert(
+            dest,
+            [
+                (1, _typed("order", 10), "2026-01-01", 1),
+                (2, _typed("refund", 20), "2026-01-01", 2),
+                (3, _typed("refund", 30), "2026-01-01", 4),
+                (4, {"amount": 40}, "2026-01-01", 5),
+            ],
+            table=source_table,
+        )
+        _run(dest, json_columns=WHEN_COLUMNS, source_table=source_table)
+        assert [(r["order_amount"], r["refund_amount"]) for r in _rows(dest)] == [
+            (10, None),
+            (None, 20),
+            (None, None),
+            (None, None),
+        ]
+
+    def test_excluded_row_is_not_a_failed_cast(self, dest, caplog):
+        _insert(dest, [(1, _typed("note", "many"), "2026-01-01", 1)])
+        with caplog.at_level(logging.WARNING):
+            _run(dest, json_columns=WHEN_COLUMNS, detect_failed_casts=True)
+        assert not [r for r in caplog.records if "don't convert" in r.getMessage()]
+
+        _insert(dest, [(2, _typed("order", "many"), "2026-01-02", 2)])
+        with caplog.at_level(logging.WARNING):
+            _run(dest, json_columns=WHEN_COLUMNS, detect_failed_casts=True)
+        assert any("'order_amount'" in r.getMessage() for r in caplog.records)
+        assert not [r for r in caplog.records if "'refund_amount'" in r.getMessage()]
+
+    def test_shares_a_selected_element_with_unconditional_entries(self, dest):
+        _insert(
+            dest,
+            [
+                (
+                    1,
+                    _tagged(("vendor/article/1", {"id": "a1", "words": 7})),
+                    "2026-01-01",
+                    1,
+                ),
+                (
+                    2,
+                    _tagged(("vendor/article/1", {"id": "a2", "words": 9})),
+                    "2026-01-01",
+                    2,
+                ),
+            ],
+        )
+        columns = {
+            "article_id": SELECTOR_COLUMNS["article_id"],
+            "words": {
+                **SELECTOR_COLUMNS["words"],
+                "when": {"column": "landing_offset", "value": 2},
+            },
+        }
+        _run(dest, json_columns=columns)
+        assert [(r["article_id"], r["words"]) for r in _rows(dest)] == [
+            ("a1", None),
+            ("a2", 9),
+        ]
+
+    def test_condition_must_read_a_source_column(self, dest):
+        _insert(dest, [(1, _typed("order", 10), "2026-01-01", 1)])
+        columns = {
+            "order_amount": {
+                **WHEN_COLUMNS["order_amount"],
+                "when": {"column": "event_name", "value": "order"},
+            }
+        }
+        stats = _runner(dest, json_columns=columns).run()
+        assert stats["status"] == "failed"
+        assert "has a 'when' on column 'event_name'" in stats["error"]
+
+    def test_changing_the_condition_needs_full_refresh(self, dest):
+        _insert(dest, [(1, _typed("order", 10), "2026-01-01", 1)])
+        unconditional = {"order_amount": {"column": "payload", "path": "amount"}}
+        _run(dest, json_columns=unconditional)
+        _insert(dest, [(1, _typed("order", 11), "2026-01-02", 2)])
+        conditional = {
+            "order_amount": {
+                **unconditional["order_amount"],
+                "when": {"column": "payload", "path": "type", "value": "order"},
+            }
+        }
+        stats = _runner(dest, json_columns=conditional).run()
+        assert stats["status"] == "failed"
+        assert "--full-refresh" in stats["error"]
+        _run(dest, json_columns=conditional, full_refresh=True)
