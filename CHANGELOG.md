@@ -1,3 +1,30 @@
+## 0.55.0 — 2026-12-14
+
+### Added
+- Track deletions on incremental sources with key sweeps (historize.deletion_keys) (#731)
+- Re-read rows behind the watermark in incremental scd1 historize runs (#753)
+- Set the load file format per pipeline and name the key when a data type is refused (#751)
+- Load Parquet list columns as arrays in native_load on BigQuery (#749)
+- Read a JSON array into a typed array column in json_columns (#747)
+- Read a json_columns value only on rows matching a condition (#743)
+- Freeze a table's schema with schema_contract (#733)
+- Pace API requests to a declared rate limit (#729)
+- Load date-window batches from DateWindowResolver and warn when load_batch_days is ignored (#725)
+- Record the command and code versions in the log file (#723)
+
+
+### Fixed
+- Keep a json_columns timestamp with more than six fractional digits on BigQuery (#745)
+- Load pending packages before extracting so no batch is skipped (#739)
+- Summarize a multi-load run as one line so setup isn't inflated (#737)
+- Show the terminal event in the native_load latest view when timestamps tie (#735)
+- List ADLS files for native_load through read_files instead of LIST (#727)
+- Count each day once when judging a pipeline's usual gap (#721)
+
+
+### Performance
+- Stream BigQuery reads in the database adapter instead of loading the result into memory (#741)
+
 ## 0.54.0 — 2026-12-03
 
 ### Breaking Changes
