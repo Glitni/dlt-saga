@@ -43,6 +43,7 @@ class TargetWriter:
                 data.apply_hints(primary_key=self.config.primary_key)
 
         data.apply_hints(schema_contract=self.config.schema_contract)
+        data.apply_hints(file_format=self.config.loader_file_format)
 
         # Apply column-specific hints if any (filtering out custom fields like 'default')
         dlt_columns = self.config.get_dlt_column_hints()

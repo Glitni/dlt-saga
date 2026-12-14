@@ -8,6 +8,10 @@ from dlt_saga.pipeline_config.base_config import (
     BASE_WRITE_DISPOSITIONS,
     DEFAULT_WRITE_DISPOSITION,
 )
+from dlt_saga.pipelines.loader_file_format import (
+    LOADER_FILE_FORMATS,
+    validate_loader_file_format,
+)
 from dlt_saga.pipelines.schema_contract import (
     ENTITIES,
     MODES,
@@ -275,6 +279,24 @@ class TargetConfig:
         },
     )
 
+    # Load file format
+    loader_file_format: Optional[str] = field(
+        default=None,
+        metadata={
+            "description": (
+                "File format dlt writes the load in: 'parquet' or 'jsonl'. "
+                "Unset (default) uses the destination's default. Set 'jsonl' "
+                "for data with nested values (arrays or objects) on BigQuery, "
+                "which cannot load them from parquet: the run fails naming "
+                "this key, and with 'jsonl' they land as JSON columns. jsonl "
+                "files are larger and slower to load than parquet. Ignored by "
+                "native_load and historize-only pipelines, which do not load "
+                "through dlt."
+            ),
+            "enum": list(LOADER_FILE_FORMATS),
+        },
+    )
+
     # Schema contract
     schema_contract: Optional[Union[str, Dict[str, str]]] = field(
         default=None,
@@ -530,6 +552,7 @@ class TargetConfig:
         self._validate_min_rows()
         self._validate_failed_pending_packages()
         validate_schema_contract(self.schema_contract)
+        validate_loader_file_format(self.loader_file_format)
         self._normalize_keys()
         self._validate_nullable_key_columns()
         self._normalize_enums()
