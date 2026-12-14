@@ -36,7 +36,10 @@ from dlt_saga.utility.cli.pipeline_state import (
     selection_needs_state,
 )
 from dlt_saga.utility.cli.profiles import ProfileTarget, get_profiles_config
-from dlt_saga.utility.cli.reporting import summarize_load_info
+from dlt_saga.utility.cli.reporting import (
+    summarize_historize_run,
+    summarize_load_info,
+)
 from dlt_saga.utility.cli.selectors import PipelineSelector, format_selection
 from dlt_saga.utility.collisions import check_target_collisions
 from dlt_saga.utility.dataframe_libs import preload_dataframe_libs
@@ -78,6 +81,9 @@ class PipelineResult:
     # started) — developer feedback, not a run outcome. Excluded from the
     # `saga report` telemetry recorded by `_record_run`.
     config_error: bool = False
+    # True when a load package an earlier run left pending kept the pipeline
+    # from extracting, which ``--discard-failed-pending`` gets past.
+    blocked_by_pending_package: bool = False
 
     def __post_init__(self) -> None:
         # The error leaves the process (stderr summary, run records, notifiers),
@@ -247,6 +253,7 @@ class Session:
         start_value_override: Optional[str] = None,
         end_value_override: Optional[str] = None,
         exclude: Optional[List[str]] = None,
+        discard_failed_pending: bool = False,
     ) -> SessionResult:
         """Run data ingestion pipelines.
 
@@ -259,6 +266,8 @@ class Session:
             end_value_override: Override end value for incremental loading.
             exclude: Selector expressions whose matches are removed from the
                 selection. Exclusion wins over ``select``.
+            discard_failed_pending: Apply ``failed_pending_packages: discard``
+                to every pipeline in this run.
 
         Returns:
             SessionResult with per-pipeline outcomes.
@@ -269,6 +278,7 @@ class Session:
             full_refresh=full_refresh,
             start_value_override=start_value_override,
             end_value_override=end_value_override,
+            discard_failed_pending=discard_failed_pending,
         ):
 
             def _ingest_and_record() -> SessionResult:
@@ -338,6 +348,7 @@ class Session:
         start_value_override: Optional[str] = None,
         end_value_override: Optional[str] = None,
         exclude: Optional[List[str]] = None,
+        discard_failed_pending: bool = False,
     ) -> SessionResult:
         """Run both ingest and historize sequentially.
 
@@ -356,6 +367,8 @@ class Session:
             end_value_override: Override end value for incremental loading.
             exclude: Selector expressions whose matches are removed from the
                 selection. Exclusion wins over ``select``.
+            discard_failed_pending: Apply ``failed_pending_packages: discard``
+                to every pipeline in this run.
 
         Returns:
             SessionResult combining ingest and historize outcomes.
@@ -366,6 +379,7 @@ class Session:
             full_refresh=full_refresh,
             start_value_override=start_value_override,
             end_value_override=end_value_override,
+            discard_failed_pending=discard_failed_pending,
         ):
 
             def _run_and_record() -> SessionResult:
@@ -1290,13 +1304,14 @@ class Session:
                 # developer feedback, not recorded as a run outcome. Anything raised
                 # by the run itself is a run failure and is recorded, ValueError
                 # included (an API error, undecodable data, a source-state check).
-                from dlt_saga.pipelines.row_guard import MinRowsNotMetError
+                from dlt_saga.pipelines.load_abort import LoadAbandonedError
+                from dlt_saga.pipelines.pending_packages import PendingPackageError
 
                 config_error = isinstance(e, PipelineConfigError)
-                # A ValueError's message is written to be actionable, and a tripped
-                # row guard's says what happened and what to check — a traceback
-                # would only add noise.
-                expected_failure = isinstance(e, (ValueError, MinRowsNotMetError))
+                # A ValueError's message is written to be actionable, and an
+                # abandoned load's says what happened and what to check — a
+                # traceback would only add noise.
+                expected_failure = isinstance(e, (ValueError, LoadAbandonedError))
                 # Failure display is single-sourced through the CLI end-of-run summary
                 # (_exit_if_failures), which lists every failure on stderr. The inline
                 # log here exists for the *traceback* on a genuine failure; anything
@@ -1317,6 +1332,7 @@ class Session:
                     error=str(e),
                     config=config,
                     config_error=config_error,
+                    blocked_by_pending_package=isinstance(e, PendingPackageError),
                 )
 
     # -------------------------------------------------------------------
@@ -1448,27 +1464,7 @@ class Session:
                 run_result = runner.run()
 
                 if run_result["status"] == "completed":
-                    mode = run_result["mode"]
-                    duration = run_result.get("duration", 0)
-                    timings = run_result.get("timings", {})
-                    timing_parts = ", ".join(
-                        f"{k}: {v:.1f}s" for k, v in timings.items()
-                    )
-                    detail = (
-                        "all snapshots"
-                        if mode == "full_reprocess"
-                        else f"{run_result['snapshots_processed']} snapshot(s)"
-                    )
-                    stats_parts = []
-                    # A run that processed snapshots reports its row count even when
-                    # it is 0 — "nothing changed" is a result, not an absent one.
-                    if run_result.get("snapshots_processed"):
-                        rows = run_result.get("new_or_changed_rows") or 0
-                        stats_parts.append(f"{rows} rows")
-                    if run_result.get("deleted_rows"):
-                        stats_parts.append(f"{run_result['deleted_rows']} deletions")
-                    stats_str = f", {', '.join(stats_parts)}" if stats_parts else ""
-                    msg = f"{config.pipeline_name}: {mode} ({detail}{stats_str}, {duration:.1f}s [{timing_parts}])"
+                    msg = summarize_historize_run(config.pipeline_name, run_result)
                     logger.info("%s%s", prefix, msg)
                     fire_pipeline_complete(config, "historize", run_result)
                     return PipelineResult(

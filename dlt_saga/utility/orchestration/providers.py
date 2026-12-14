@@ -46,6 +46,7 @@ class OrchestrationProvider(ABC):
         force: bool = False,
         worker_concurrency: Optional[int] = None,
         job_labels: Optional[Dict[str, str]] = None,
+        discard_failed_pending: bool = False,
     ) -> TriggerResult:
         """Trigger workers to execute an execution plan.
 
@@ -65,6 +66,10 @@ class OrchestrationProvider(ABC):
                 forwarded so workers tag their warehouse jobs with the values
                 resolved where the run was started (a worker's own
                 environment lacks what the scheduler gave the orchestrator).
+            discard_failed_pending: Have workers discard a load package an
+                earlier run left pending if loading it again fails
+                (``--discard-failed-pending``), for workers whose dlt working
+                directory outlives a run.
 
         Returns:
             TriggerResult with a reference to the triggered execution.
@@ -112,6 +117,7 @@ class CloudRunProvider(OrchestrationProvider):
         force: bool = False,
         worker_concurrency: Optional[int] = None,
         job_labels: Optional[Dict[str, str]] = None,
+        discard_failed_pending: bool = False,
     ) -> TriggerResult:
         from dlt_saga.utility.orchestration.cloud_run_trigger import CloudRunJobTrigger
 
@@ -128,6 +134,7 @@ class CloudRunProvider(OrchestrationProvider):
             force=force,
             worker_concurrency=worker_concurrency,
             job_labels=job_labels,
+            discard_failed_pending=discard_failed_pending,
         )
         return TriggerResult(execution_reference=execution_name)
 
@@ -196,12 +203,14 @@ class StdoutProvider(OrchestrationProvider):
         force: bool = False,
         worker_concurrency: Optional[int] = None,
         job_labels: Optional[Dict[str, str]] = None,
+        discard_failed_pending: bool = False,
     ) -> TriggerResult:
         output = {
             "execution_id": execution_id,
             "task_count": task_count,
             "command": command,
             "force": force,
+            "discard_failed_pending": discard_failed_pending,
             "worker_concurrency": worker_concurrency,
             "job_labels": job_labels or {},
         }

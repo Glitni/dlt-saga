@@ -41,16 +41,13 @@ import logging
 from dataclasses import dataclass
 from typing import Any, Dict, Optional
 
+from dlt_saga.pipelines.load_abort import LoadAbandonedError, discard_pending_packages
+
 logger = logging.getLogger(__name__)
 
 
-class MinRowsNotMetError(RuntimeError):
-    """Raised when a load carries fewer rows than the configured ``min_rows``.
-
-    A genuine run failure, recorded as one so it reaches ``saga report`` and
-    ``--select "state:failed"``. The callers that print tracebacks special-case
-    it, since the message is self-explanatory.
-    """
+class MinRowsNotMetError(LoadAbandonedError):
+    """Raised when a load carries fewer rows than the configured ``min_rows``."""
 
 
 def resolve_guarded_row_count(
@@ -81,25 +78,6 @@ def resolve_guarded_row_count(
     )
 
 
-def _pending_packages(pipeline: Any) -> set:
-    """Return the ids of load packages already pending for *pipeline*.
-
-    Captured before extraction so the guard can tell a package left by an
-    earlier crashed run apart from the one it is about to reject — dlt drops
-    them together, which is worth naming rather than doing silently.
-
-    Best-effort: an introspection failure yields an empty set, which only
-    costs the warning, never correctness.
-    """
-    try:
-        return set(pipeline.list_normalized_load_packages()) | set(
-            pipeline.list_extracted_load_packages()
-        )
-    except Exception:  # pragma: no cover - defensive; dlt API shape only
-        logger.debug("Could not list pending load packages", exc_info=True)
-        return set()
-
-
 @dataclass
 class RowGuard:
     """Row-count threshold enforced between dlt's normalize and load steps.
@@ -121,7 +99,7 @@ class RowGuard:
     # can tell the operator the next run would otherwise load it.
     _drop_failed: bool = False
 
-    def run(self, pipeline: Any, data: Any) -> Any:
+    def run(self, pipeline: Any, data: Any, **extract_args: Any) -> Any:
         """Run *pipeline* over *data*, enforcing the threshold before loading.
 
         Splits dlt's ``run()`` into its extract → normalize → load phases so the
@@ -133,6 +111,7 @@ class RowGuard:
         Args:
             pipeline: dlt Pipeline instance.
             data: Resource or source to load.
+            **extract_args: Passed on to ``pipeline.extract()``.
 
         Returns:
             LoadInfo from ``pipeline.load()``.
@@ -140,15 +119,14 @@ class RowGuard:
         Raises:
             MinRowsNotMetError: If the load carries fewer than ``min_rows`` rows.
         """
-        preexisting = _pending_packages(pipeline)
-        pipeline.extract(data)
+        pipeline.extract(data, **extract_args)
         normalize_info = pipeline.normalize()
         row_count = resolve_guarded_row_count(
             getattr(normalize_info, "row_counts", None), self.table_name
         )
 
         if row_count < self.min_rows:
-            self._discard_pending(pipeline, preexisting)
+            self._discard_pending(pipeline)
             raise MinRowsNotMetError(self._message(row_count))
 
         logger.debug(
@@ -159,46 +137,23 @@ class RowGuard:
         )
         return pipeline.load()
 
-    def _discard_pending(self, pipeline: Any, preexisting: set) -> None:
+    def _discard_pending(self, pipeline: Any) -> None:
         """Drop the rejected load package so no later run can pick it up.
 
         Without this, dlt finds the normalized package on the next run and
         loads it then — turning a refused load into the same damage a day
-        later, with nothing connecting the two.
-
-        Discarding is all-or-nothing, so a package left behind by an *earlier*
-        crashed run is discarded alongside this one. That is still the better
-        of the two outcomes (the alternative is the delayed rewrite above), and
-        it is named rather than swallowed. ``abort_packages`` also rolls local
-        state back to before the oldest discarded package, so an incremental
-        source re-extracts it.
+        later, with nothing connecting the two. ``abort_packages`` also rolls
+        local state back to before the package, so an incremental source
+        re-extracts it.
 
         Args:
             pipeline: dlt Pipeline instance.
-            preexisting: Package ids pending *before* this run extracted, from
-                :func:`_pending_packages`.
         """
-        if preexisting:
-            logger.warning(
-                "Discarding %d pending load package(s) from an earlier run "
-                "alongside the rejected one — dlt drops them together: %s",
-                len(preexisting),
-                ", ".join(sorted(preexisting)),
-            )
-        try:
-            pipeline.abort_packages()
-        except Exception as exc:
-            # The package is still on disk and the next run will load it, which
-            # is exactly the damage this guard exists to prevent. Say so loudly;
-            # the raised error carries the same warning for the run summary.
-            logger.error(
-                "Could not drop the rejected load package for %s: %s. The next "
-                "run will load it unless it is cleared manually "
-                "(`saga destroy` or deleting the pipeline working directory).",
-                self.pipeline_name or self.table_name,
-                exc,
-            )
-            self._drop_failed = True
+        # A package left on disk is loaded by the next run, which is exactly the
+        # damage this guard exists to prevent; the raised error says so too.
+        self._drop_failed = not discard_pending_packages(
+            pipeline, self.pipeline_name or self.table_name or "pipeline"
+        )
 
     def _message(self, row_count: int) -> str:
         """Build the user-facing abort message."""

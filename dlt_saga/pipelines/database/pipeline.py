@@ -68,17 +68,14 @@ class DatabasePipeline(BasePipeline):
         else:
             incremental_column = None
 
-        # Fetch data using ConnectorX (returns Arrow table by default)
-        arrow_table = self.client.fetch_data(
+        # Arrow tables or record batches, which dlt writes out as they arrive.
+        arrow_data = self.client.iter_arrow(
             incremental_value=incremental_value,
             incremental_column=incremental_column,
-            return_type="arrow",
         )
 
-        # Convert Arrow table to dlt resource
-        # dlt.resource can handle Arrow tables directly
         resource = dlt.resource(
-            arrow_table, name=self.table_name, write_disposition="auto"
+            arrow_data, name=self.table_name, write_disposition="auto"
         )
 
         # Build description

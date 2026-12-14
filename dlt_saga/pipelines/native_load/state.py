@@ -52,6 +52,15 @@ LOG_ORPHAN_TIMESTAMP_COLUMN = "started_at"
 LOG_ORPHAN_STALE_HOURS = _STALE_HOURS
 
 
+# A terminal event (finished_at set) wins over a 'started' row at the same
+# timestamp, so a load that finishes within the clock's resolution isn't
+# shadowed by its own started row.
+_LATEST_EVENT_FIRST = (
+    "COALESCE(finished_at, started_at) DESC, "
+    "CASE WHEN finished_at IS NULL THEN 1 ELSE 0 END ASC"
+)
+
+
 def make_load_id(pipeline_name: str, uri: str, generation: Optional[int]) -> str:
     """Create a deterministic load ID from (pipeline, uri, generation).
 
@@ -170,7 +179,7 @@ class NativeLoadStateManager:
             f"SELECT {self._dest.select_all_except(['rn'])} FROM ("
             f"  SELECT *, ROW_NUMBER() OVER ("
             f"    PARTITION BY pipeline_name, source_uri "
-            f"    ORDER BY COALESCE(finished_at, started_at) DESC"
+            f"    ORDER BY {_LATEST_EVENT_FIRST}"
             f"  ) AS rn "
             f"  FROM {table_id}"
             f") WHERE rn = 1"
@@ -268,11 +277,7 @@ class NativeLoadStateManager:
             f"  SELECT {columns}, status, started_at, "
             f"    ROW_NUMBER() OVER ("
             f"      PARTITION BY {key} "
-            f"      ORDER BY COALESCE(finished_at, started_at) DESC, "
-            # Tiebreak: a terminal event (success/failed, finished_at set) wins
-            # over a 'started' row (finished_at NULL) when timestamps are equal,
-            # so a same-instant failure isn't shadowed by its own started row.
-            f"      CASE WHEN finished_at IS NULL THEN 1 ELSE 0 END ASC"
+            f"      ORDER BY {_LATEST_EVENT_FIRST}"
             f"    ) AS rn "
             f"  FROM {table_id} "
             f"  WHERE pipeline_name = '{pn}' {cursor_filter}"

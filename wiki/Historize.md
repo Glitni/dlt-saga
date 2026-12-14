@@ -181,6 +181,23 @@ move their `_dlt_valid_from`.
 - **Late arrivals:** `detect_late_arrivals: true` re-merges from the earliest late snapshot. Nothing
   is rewound, so the retention guard doesn't apply.
 
+**Rows that appear at or below the watermark.** An incremental run reads the rows above the watermark, the highest `snapshot_column` value already processed. A source whose rows don't become visible in `snapshot_column` order, such as a table fed by a stream that stamps a row before it is written, can get a row at or below the watermark after a run has passed it. That row is never read, and its key stays one version behind until its next row arrives. Late-arrival detection finds such rows only when the source has an `arrival_column`. Without one, set `watermark_lookback_hours`:
+
+```yaml
+historize:
+  strategy: scd1
+  snapshot_column: ingested_at
+  order_by: [ingested_at, landing_offset]
+  watermark_lookback_hours: 6
+```
+
+- Every incremental run then also re-reads the rows from that many hours before the watermark, in the same statement as the new rows. A row that wasn't there before is ranked against the stored version of its key like any other. Rows already merged write nothing.
+- The lookback is measured in `snapshot_column` time from the watermark, not from the time of the run: a row is picked up if, at some run after it became visible, its `snapshot_column` value is within the lookback of the watermark. Size it from how far behind the newest row a late one can appear.
+- Cost: every incremental run reads that stretch of the source again, also when nothing is new, so a run with nothing above the watermark still executes. With a 6-hour lookback on an hourly schedule each row is read about seven times.
+- The watermark only moves forward: a run that finds nothing above it records the same watermark.
+- First runs, `--full-refresh` and partial refreshes read their own scope and ignore the key. It is not part of the config fingerprint, so changing it needs no rebuild.
+- Works together with `track_deletions: true`, `deletion_keys` and late-arrival detection. With `detect_late_arrivals` unset, the late-arrival warning then only reports late rows older than the lookback, since the run merges the others.
+
 **Deletions** are opt-in with `track_deletions: true`, for sources that deliver full snapshots
 (`delivery: full`, the default — see [Delivery: full vs incremental](#delivery-full-vs-incremental)):
 
@@ -208,7 +225,7 @@ historize:
 
 **Not supported with `scd1`:** `track_columns`, `ignore_columns`, a renamed `valid_to_column`; a
 `merge_key` or renamed `is_deleted_column` without `track_deletions: true` — these are rejected
-rather than ignored. `order_by` is rejected under `scd2`.
+rather than ignored. `order_by` is rejected under `scd2`, and `watermark_lookback_hours` under `scd2` and `insert_only`.
 
 **Switching strategy** changes the config fingerprint, so the next run asks for `--full-refresh`.
 Going from `scd1` to `scd2` can't recover the versions `scd1` already overwrote. The rebuilt history
@@ -290,6 +307,7 @@ historize:
 | `dedup_window_column` | `historize:` | `partition_column` | `insert_only` only: the date or timestamp column a dedup window bounds on. Must be carried into the historized table |
 | `batch_max_rows` | `historize:` | unset | `insert_only` only: most source rows processed per statement; a larger run is split into recorded batches. Unset processes a run in one statement |
 | `order_by` | `historize:` | `[snapshot_column]` | `scd1` only: columns ranking a key's versions, highest wins. With `track_deletions: true` it must start with `snapshot_column` |
+| `watermark_lookback_hours` | `historize:` | unset | `scd1` only: every incremental run also re-reads the rows from this many hours before the watermark, so a row that appears at or below it is still merged. See [SCD1: latest version per key](#scd1-latest-version-per-key) |
 | `snapshot_column` | `historize:` | `_dlt_ingested_at` | Column identifying each delivery (a complete snapshot under `delivery: full`); its value becomes `_dlt_valid_from` |
 | `track_columns` | `historize:` | — | Opt-in allowlist: only these columns drive change detection (all columns still appear in output) |
 | `ignore_columns` | `historize:` | `[]` | Columns excluded from change detection (still appear in output) |
@@ -311,7 +329,7 @@ historize:
 | `table_name` | `historize:` | — | Explicit name for the historized output table (overrides the auto-generated name). Legacy alias: `output_table` |
 | `table_suffix` | `historize:` | `_historized` | Suffix appended to the source table name when `table_name` is not set. Legacy alias: `output_table_suffix` |
 | `filters` | `historize:` | — | Declarative row filter applied only during historize — see [Filtering the source](#filtering-the-source) |
-| `json_columns` | `historize:` | — | Typed columns extracted from a JSON source column (`{column, path, data_type}` per output name) — see [Columns from a JSON source column](#columns-from-a-json-source-column) |
+| `json_columns` | `historize:` | — | Typed columns extracted from a JSON source column (`{column, path, data_type, array, when}` per output name) — see [Columns from a JSON source column](#columns-from-a-json-source-column) |
 | `detect_failed_casts` | `historize:` | `false` | Warn about `json_columns` values that are present but don't convert to their `data_type`. Reads the JSON columns of the processed rows a second time |
 | `description` | `historize:` | inherited | Table description for the historized table (overrides top-level `description`) — see [Descriptions & classification](#descriptions--classification) |
 | `classification` | `historize:` | inherited | Table classification for the historized table (overrides top-level `classification`) |
@@ -554,8 +572,10 @@ Each entry maps an output column name to:
 | `column` | required | Source column holding the JSON: a JSON-typed column, or a string containing JSON |
 | `path` | required | Keys from the root to the value, as a dotted string (`meta.tenant`) or a list (`[meta, tenant]`). Parsed the same way as a filter's `path`; a key that isn't a plain identifier (`content-type`, `zip code`) is quoted for the destination, and a key containing a `.` needs the list form (`[headers, "a.b"]`). In the list form an item may be a selector that picks an element of an array (see [below](#picking-an-element-of-an-array)) |
 | `data_type` | `text` | `text`, `bigint`, `double`, `bool`, `timestamp`, `date` or `json` |
+| `array` | `false` | Read the JSON array at the path into an array column of `data_type` (see [below](#reading-an-array)) |
+| `when` | | One condition, or a list of them, on the source row: the value is read only on rows where all of them hold (see [below](#reading-a-value-only-on-some-rows)) |
 
-**`text` is the value as text, whatever it is**: a scalar unquoted (`hi`, `5`, `true`), an object or array as its JSON text. The other scalar types convert that text, so an object under `bigint` is a failed conversion (`NULL`, reported with `detect_failed_casts` — see below). **`json` keeps the value as a JSON document** — object, array or scalar — in the destination's JSON type: `JSON` on BigQuery and DuckDB, `STRING` on Databricks — where it is the same as `text`: an object or array is its JSON text, but a scalar at the path is unquoted (`x`, not `"x"`), so parse the column only where the path leads to a document. Use it to carry a sub-document as its own column, typically with the envelope in [`exclude_columns`](#leaving-columns-out) so that change detection sees only that part of the payload:
+**`text` is the value as text, whatever it is**: a scalar unquoted (`hi`, `5`, `true`), an object or array as its JSON text. The other scalar types convert that text, so an object under `bigint` is a failed conversion (`NULL`, reported with `detect_failed_casts` — see below). A `timestamp` keeps microseconds: fractional digits beyond the sixth are dropped, not rounded. **`json` keeps the value as a JSON document** — object, array or scalar — in the destination's JSON type: `JSON` on BigQuery and DuckDB, `STRING` on Databricks — where it is the same as `text`: an object or array is its JSON text, but a scalar at the path is unquoted (`x`, not `"x"`), so parse the column only where the path leads to a document. Use it to carry a sub-document as its own column, typically with the envelope in [`exclude_columns`](#leaving-columns-out) so that change detection sees only that part of the payload:
 
 ```yaml
 historize:
@@ -564,6 +584,41 @@ historize:
     event_type: { column: payload, path: type }
   exclude_columns: [payload]     # a volatile field elsewhere in the payload opens no versions
 ```
+
+### Reading an array
+
+With `array: true` the path leads to a JSON array, and the column is an array holding each of its elements as `data_type`:
+
+```yaml
+historize:
+  json_columns:
+    tags:
+      column: payload
+      path: fields.tags
+      array: true
+    scores:
+      column: payload
+      path: fields.scores
+      data_type: bigint
+      array: true
+    authors:
+      column: payload
+      path: fields.authors
+      data_type: json
+      array: true
+```
+
+| `data_type` | BigQuery | Databricks | DuckDB |
+|---|---|---|---|
+| `text` | `ARRAY<STRING>` | `ARRAY<STRING>` | `VARCHAR[]` |
+| `bigint` | `ARRAY<INT64>` | `ARRAY<BIGINT>` | `BIGINT[]` |
+| `json` | `ARRAY<JSON>` | `ARRAY<STRING>` | `JSON[]` |
+
+- **Each element is read like a single value** of that `data_type`: under `text` a scalar unquoted and an object as its JSON text, under `json` the element as a document.
+- **The order is the array's**, and a change of order is a change of value, so it opens a version.
+- **Elements that are JSON `null` or don't convert are left out.** `detect_failed_casts` warns about the ones that don't convert.
+- **The value read is never `NULL`.** A missing path, a JSON `null`, a scalar or an object at the path, input that isn't valid JSON, or a row that `when` leaves out gives an empty array. A destination may store a `NULL` array as an empty one, and a value read as `NULL` but stored as empty would look changed on every run. Rows written before the entry was added, or after it was removed, hold what the destination stores for a column nothing was written to: `NULL` on Databricks and DuckDB, an empty array on BigQuery.
+- **An array of objects stays untyped.** `data_type: json` carries each object as a document; reading its fields into typed columns is left to a model downstream.
 
 ### Picking an element of an array
 
@@ -598,6 +653,7 @@ historize:
 - **Compared as text**, like a path-based filter: `value: 5` matches the JSON number `5` and the string `"5"`.
 - **No match is `NULL`**, and so is a value at that position that isn't an array.
 - **A path may end at a selector.** The value is then the matched element itself: its JSON text under `text`, the document under `json`.
+- **The path of an `array` entry may hold selectors too**, to read an array inside the element one picks.
 - **Selectors nest.** A path can hold more than one, each applied inside the element the previous one picked.
 - **Filters take the same paths.** A filter whose path ends at a selector tests whether an element matches, with `is_null`/`is_not_null`:
 
@@ -611,9 +667,41 @@ historize:
 
 Entries that select the same element (the same column and the same path up to and including the selector) share one search of the array per row, so reading many fields of one element costs little more than reading one. Each distinct selector is its own search. A selector is otherwise a `json_columns` entry like any other, including that changing it requires a full refresh.
 
+### Reading a value only on some rows
+
+A JSON column often holds a different kind of record from row to row: one object at a fixed place, whose keys depend on what the row is. A key path reads every row that has the key, whatever kind of row it is, so two kinds sharing a key name end up in one column. `when` restricts an entry to the rows it is meant for: the value is read where the condition holds, and the column is `NULL` on every other row.
+
+```yaml
+historize:
+  json_columns:
+    order_total:
+      column: payload
+      path: data.total
+      data_type: bigint
+      when:
+        column: event_type
+        value: order
+    refund_reason:
+      column: payload
+      path: data.reason
+      when:
+        - column: payload
+          path: schema
+          op: matches
+          value: "^vendor/refund/"
+        - column: source_system
+          value: shop
+```
+
+- **A condition is a [filter](Configuration#row-filters)**: `column`, an optional `path`, `op` (default `eq`) and `value`, with the same operators and the same comparison rules. A list of conditions holds when all of them do.
+- **It reads the source's own columns**, not another `json_columns` entry. To test a value inside a JSON column, give the condition a `path`.
+- **The row is still historized.** Only this column is `NULL` on a row the condition leaves out; use `historize.filters` to leave rows out.
+- **A row the condition leaves out is not a failed conversion**, so `detect_failed_casts` reports only values on the rows the entry reads.
+- **Changing `when` requires a full refresh**, like changing the entry's `column`, `path`, `data_type` or `array`.
+
 **They are added columns.** The derived columns come after the source's own, and the JSON column itself is still carried into the historized table, so fields you haven't extracted stay available in the history. Adding one later is a schema change on the historized table (see below). If the extracted fields are all you need, list the JSON column in [`exclude_columns`](#leaving-columns-out) — the derived columns still read it from the source.
 
-**They behave like source columns.** Use them as `primary_key`, `order_by`, `snapshot_column`, `arrival_column`, `partition_column`, `cluster_columns`, in `historize.filters`, and in `columns` docs/classification. They take part in change detection like any value column. The JSON column changes whenever an extracted field does, so under `scd2` add it to `ignore_columns` if only the extracted fields should open versions. A `json` entry is a value column only: a JSON document can't be compared, ordered or clustered on every destination, so it is refused as a key, `snapshot_column`, `arrival_column`, `order_by`, partition or cluster column, and in a filter without a `path` (`is_null`/`is_not_null` aside) — extract the scalar you need as its own entry, or filter on a path inside it.
+**They behave like source columns.** Use them as `primary_key`, `order_by`, `snapshot_column`, `arrival_column`, `partition_column`, `cluster_columns`, in `historize.filters`, and in `columns` docs/classification. They take part in change detection like any value column. The JSON column changes whenever an extracted field does, so under `scd2` add it to `ignore_columns` if only the extracted fields should open versions. A `json` entry is a value column only: a JSON document can't be compared, ordered or clustered on every destination, so it is refused as a key, `snapshot_column`, `arrival_column`, `order_by`, partition or cluster column, and in a filter without a `path` (`is_null`/`is_not_null` aside) — extract the scalar you need as its own entry, or filter on a path inside it. An `array` entry is a value column only for the same reason, and can't be named in a filter at all: filter on a path inside the source column instead.
 
 **Missing and invalid values are NULL.** A missing path, a JSON `null`, input that isn't valid JSON, or a value that doesn't convert to `data_type` is written as `NULL` — the query never fails on it. Values that are present but don't convert (`"many"` or an object as `bigint`, epoch numbers as `timestamp`) are NULL like the rest, and nothing reports them by default. Set `detect_failed_casts: true` to get a warning naming each column that has such values. The check reads the JSON columns of every row a run processes a second time, so on a large source it costs about as much as the run itself: use it while settling a config's types, or on a small source. Timestamps convert from ISO-8601 strings (an offset is honoured); `date` expects `YYYY-MM-DD`.
 
@@ -632,9 +720,9 @@ historize:
       value: t1
 ```
 
-**Rejected configs.** An output name equal to a column of the source, one historize writes itself (`_dlt_*`, the configured `valid_from_column`/`valid_to_column`/`is_deleted_column`), or one the destination reserves (BigQuery's `_PARTITION…`); a `column` that isn't a column of the source table (derived columns can't read each other); a `json` entry anywhere it would be compared (see above); and a pseudo-column `snapshot_column`/`arrival_column` such as `_PARTITIONTIME` — the source is read through a subquery, which doesn't carry pseudo-columns.
+**Rejected configs.** An output name equal to a column of the source, one historize writes itself (`_dlt_*`, the configured `valid_from_column`/`valid_to_column`/`is_deleted_column`), or one the destination reserves (BigQuery's `_PARTITION…`); a `column` that isn't a column of the source table (derived columns can't read each other); a `json` or `array` entry anywhere it would be compared (see above); and a pseudo-column `snapshot_column`/`arrival_column` such as `_PARTITIONTIME` — the source is read through a subquery, which doesn't carry pseudo-columns.
 
-**Adding, removing and changing entries.** An entry is a value column like any other, so adding or removing one is a [schema change](#schema-changes): a new entry is added to the historized table (rows written before it hold `NULL`, nothing is backfilled), and a removed one is kept with its history and `NULL` from then on. Redefining an entry that already exists (its `column`, `path` or `data_type`) prompts for `saga historize --full-refresh`: the stored column would otherwise change meaning mid-history under one name, and a type can't change in place. Removing an entry and re-adding it under the same name with another type is refused the way a source column's type change is, since the column kept its old type on the target. Spelling out `data_type: text` or reordering entries is not a change.
+**Adding, removing and changing entries.** An entry is a value column like any other, so adding or removing one is a [schema change](#schema-changes): a new entry is added to the historized table (rows written before it hold `NULL`, nothing is backfilled), and a removed one is kept with its history and `NULL` from then on. Redefining an entry that already exists (its `column`, `path`, `data_type` or `array`) prompts for `saga historize --full-refresh`: the stored column would otherwise change meaning mid-history under one name, and a type can't change in place. Removing an entry and re-adding it under the same name with another type is refused the way a source column's type change is, since the column kept its old type on the target. Spelling out `data_type: text` or reordering entries is not a change.
 
 ---
 
@@ -865,7 +953,7 @@ Notes:
 - Detection only makes sense with a custom `snapshot_column`: with the default (`_dlt_ingested_at`), snapshots are stamped at load time and can't arrive late, so detection is skipped and the default configuration pays no extra query.
 - The replay rebuilds the rewind window from the raw table, so raw must still contain every historized snapshot in that window. A **retention guard** verifies this before rewinding: if raw has lost part of the window (e.g. `partition_expiration_days` on the raw table), the run warns and skips the replay instead of truncating history — handle it manually with `--historize-from` at a boundary raw still covers, or accept the gap.
 - Detection runs for `append+historize` and `historize` (external delivery) sources; `replace`/`merge` sources overwrite prior snapshot rows, so it's skipped there.
-- External deliveries without a `_dlt_ingested_at` column can point `arrival_column` at their own load-time column (and should usually add it to `ignore_columns` so a redelivery of unchanged data doesn't register as a change). Without an arrival column, detection is skipped — with `detect_late_arrivals: true` the skip is warned about, so an opted-in pipeline can't quietly do nothing. A [pseudo-column](#pseudo-columns-ingestion-time-partitioned-sources) is accepted here.
+- External deliveries without a `_dlt_ingested_at` column can point `arrival_column` at their own load-time column (and should usually add it to `ignore_columns` so a redelivery of unchanged data doesn't register as a change). Without an arrival column, detection is skipped — with `detect_late_arrivals: true` the skip is warned about, so an opted-in pipeline can't quietly do nothing. Under `strategy: scd1`, `watermark_lookback_hours` covers a source without one (see [SCD1: latest version per key](#scd1-latest-version-per-key)). A [pseudo-column](#pseudo-columns-ingestion-time-partitioned-sources) is accepted here.
 - A replay's cost is proportional to how far back the late snapshot sits. `late_arrival_window_days` bounds it: late snapshots further behind the watermark are ignored with a warning instead of replayed, so a stray very old file can't trigger a huge rewind. Per detection run the overhead is one arrival-time query (cheap on raw tables clustered by `_dlt_ingested_at`).
 
 **Full refresh** (`--full-refresh`): rebuilds the SCD2 table from all raw snapshots. Required after config changes:
@@ -874,7 +962,7 @@ Notes:
 saga historize --full-refresh --select "filesystem__snapshots__companies"
 ```
 
-Historize detects config changes via a fingerprint stored in `_saga_historize_log` and prompts for a full refresh when any of these changes: `primary_key`, `snapshot_column`, `strategy`, `order_by`, `delivery` (`scd2` only), `track_columns`, `ignore_columns`, `exclude_columns`, `track_deletions`, `merge_key`, `filters`, a `json_columns` entry's `column`, `path` or `data_type` (adding or removing an entry is a [schema change](#schema-changes)), `table_format`, or the output column names (`valid_from_column`, `valid_to_column`, `is_deleted_column`).
+Historize detects config changes via a fingerprint stored in `_saga_historize_log` and prompts for a full refresh when any of these changes: `primary_key`, `snapshot_column`, `strategy`, `order_by`, `delivery` (`scd2` only), `track_columns`, `ignore_columns`, `exclude_columns`, `track_deletions`, `merge_key`, `filters`, a `json_columns` entry's `column`, `path`, `data_type` or `when` (adding or removing an entry is a [schema change](#schema-changes)), `table_format`, or the output column names (`valid_from_column`, `valid_to_column`, `is_deleted_column`).
 
 One kind of edit is exempt: **narrowing change detection**, i.e. adding a column to `ignore_columns` or `exclude_columns`, or dropping one from `track_columns`. Versions already written were real changes at the time and stay correct, and the hash is recomputed on every run, so the edit simply applies from the next run on and is logged at info level. Widening detection again (removing a column from `ignore_columns` or `exclude_columns`, adding one to `track_columns`) still prompts, since history before the edit has no versions for that column.
 

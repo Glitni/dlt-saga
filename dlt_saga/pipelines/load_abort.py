@@ -1,4 +1,6 @@
-"""Abort a load package whose load failed terminally before any job ran.
+"""Discarding load packages a run must not leave behind.
+
+Abort a load package whose load failed terminally before any job ran.
 
 dlt's ``load.auto_abort_on_terminal_error`` aborts a package when one of its
 *jobs* fails terminally. A terminal error while the load is still being set up
@@ -17,6 +19,43 @@ import logging
 from typing import Any
 
 logger = logging.getLogger(__name__)
+
+
+class LoadAbandonedError(RuntimeError):
+    """A load saga refused before anything was written.
+
+    A genuine run failure, recorded as one so it reaches ``saga report`` and
+    ``--select "state:failed"``. Its message says what happened and what to
+    check, so the callers that print tracebacks leave it to the run summary.
+    """
+
+
+def discard_pending_packages(pipeline: Any, target: str) -> bool:
+    """Drop *pipeline*'s pending load packages so no later run picks them up.
+
+    ``abort_packages`` also rolls local state back to before the oldest
+    discarded package, so an incremental source re-extracts it.
+
+    Args:
+        pipeline: dlt Pipeline instance.
+        target: Pipeline or table name, for the log message.
+
+    Returns:
+        False when the packages could not be dropped.
+    """
+    try:
+        pipeline.abort_packages()
+    except Exception as exc:
+        logger.error(
+            "Could not drop the pending load package(s) for %s: %s. The next "
+            "run will pick them up unless the pipeline's working directory "
+            "(%s) is deleted.",
+            target,
+            exc,
+            getattr(pipeline, "working_dir", "under ~/.dlt"),
+        )
+        return False
+    return True
 
 
 def abort_after_terminal_load_failure(pipeline: Any, exc: BaseException) -> bool:
@@ -55,11 +94,12 @@ def abort_after_terminal_load_failure(pipeline: Any, exc: BaseException) -> bool
     except Exception as abort_exc:
         logger.warning(
             "Could not abort the load package for %s after a terminal load "
-            "failure: %s. The next run will retry it instead of extracting; "
-            "clear it with `dlt pipeline %s abort-packages`.",
+            "failure: %s. The next run loads it again before extracting; "
+            "clear it with `dlt pipeline %s --pipelines-dir %s abort-packages`.",
             pipeline.pipeline_name,
             abort_exc,
             pipeline.pipeline_name,
+            getattr(pipeline, "pipelines_dir", "~/.dlt/pipelines_*"),
         )
         return False
 

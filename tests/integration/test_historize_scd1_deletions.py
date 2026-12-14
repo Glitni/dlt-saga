@@ -205,6 +205,48 @@ class TestScd1DeletionsIncremental:
         assert _target(dest)[("A", 2)] == ("pro", "2026-01-02 00:00:00", True)
 
 
+class TestScd1DeletionsWatermarkLookback:
+    """A lookback starts mid-sequence; deletions must come out as without it."""
+
+    def test_rereading_snapshots_changes_nothing(self, dest):
+        _insert(dest, "2026-01-01", [(1, "free"), (2, "pro")])
+        _insert(dest, "2026-01-02", [(1, "free")])
+        _insert(dest, "2026-01-03", [(1, "free"), (3, "pro")])
+        _run(dest, full_refresh=True)
+        before = _target(dest)
+
+        stats = _run(dest, watermark_lookback_hours=36)
+
+        assert (stats["new_or_changed_rows"], stats["deleted_rows"]) == (0, 0)
+        assert _target(dest) == before
+
+    def test_new_snapshot_with_lookback_matches_a_run_without(self, dest):
+        _insert(dest, "2026-01-01", [(1, "free"), (2, "pro"), (3, "pro")])
+        _insert(dest, "2026-01-02", [(1, "free"), (2, "pro")])
+        _run(dest, full_refresh=True)
+
+        _insert(dest, "2026-01-03", [(1, "team"), (3, "pro")])
+        stats = _run(dest, watermark_lookback_hours=24)
+
+        assert stats["deleted_rows"] == 1
+        assert _target(dest) == {
+            ("A", 1): ("team", "2026-01-03 00:00:00", False),
+            ("A", 2): ("pro", "2026-01-03 00:00:00", True),
+            ("A", 3): ("pro", "2026-01-03 00:00:00", False),
+        }
+
+    def test_key_added_late_to_a_processed_snapshot_is_picked_up(self, dest):
+        _insert(dest, "2026-01-01", [(1, "free")])
+        _insert(dest, "2026-01-02", [(1, "free")])
+        _run(dest, full_refresh=True)
+
+        _insert(dest, "2026-01-02", [(2, "pro")])
+        _run(dest, watermark_lookback_hours=24)
+
+        assert _target(dest)[("A", 2)] == ("pro", "2026-01-02 00:00:00", False)
+        assert _target(dest)[("A", 1)] == ("free", "2026-01-01 00:00:00", False)
+
+
 class TestScd1DeletionsOrderByTiebreaker:
     """``order_by`` past the snapshot column ranks rows within one snapshot."""
 

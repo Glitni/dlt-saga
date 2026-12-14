@@ -155,6 +155,7 @@ class TestCloudRunProvider:
             force=False,
             worker_concurrency=None,
             job_labels=None,
+            discard_failed_pending=False,
         )
         assert (
             result.execution_reference == "projects/p/locations/r/jobs/j/executions/e"
@@ -182,6 +183,7 @@ class TestCloudRunProvider:
             force=False,
             worker_concurrency=2,
             job_labels=None,
+            discard_failed_pending=False,
         )
 
     @patch.dict("os.environ", {}, clear=True)

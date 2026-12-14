@@ -276,12 +276,12 @@ class NativeLoadPipeline(BasePipeline):
             return [self._build_load_info_entry(loaded=total_rows)]
 
         except Exception as exc:
-            from dlt_saga.pipelines.row_guard import MinRowsNotMetError
+            from dlt_saga.pipelines.load_abort import LoadAbandonedError
 
-            # A tripped row guard is an expected outcome with a self-explanatory
+            # An abandoned load is an expected outcome with a self-explanatory
             # message; it is still a real run failure, just not one a traceback
             # helps with. Matches the dlt-based path in BasePipeline.run.
-            if not isinstance(exc, (ValueError, MinRowsNotMetError)):
+            if not isinstance(exc, (ValueError, LoadAbandonedError)):
                 self.logger.error("Native load failed: %s", exc, exc_info=True)
             raise
 
@@ -1235,6 +1235,11 @@ class NativeLoadPipeline(BasePipeline):
         opts: dict = {}
         if self.native_config.file_type == "csv":
             opts.update(self._build_csv_format_options())
+        if (
+            self.native_config.file_type == "parquet"
+            and self.native_config.parquet_lists_as_arrays
+        ):
+            opts["lists_as_arrays"] = True
         if self.native_config.max_bad_records:
             opts["max_bad_records"] = self.native_config.max_bad_records
         if self.native_config.ignore_unknown_values:

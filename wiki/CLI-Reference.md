@@ -67,9 +67,29 @@ saga ingest [OPTIONS]
 | `-f, --force` | off | Execute even if source hasn't changed |
 | `--start-value-override TEXT` | — | Override incremental start value (backfill) |
 | `--end-value-override TEXT` | — | Override incremental end value |
+| `--discard-failed-pending` | off | Discard a load package an earlier run left pending if loading it again fails, even when part of it is already in an `append` table (see [Load packages left pending](#load-packages-left-pending)) |
+| `-y, --yes` | off | Skip confirmation prompts |
 | `-v, --verbose` | off | Enable debug logging |
 | `--profile TEXT` | `default` | Profile name |
 | `--target TEXT` | — | Target within profile |
+
+### Load packages left pending
+
+A run interrupted between extracting and loading, or a load that fails with an error dlt treats as retryable, leaves a load package in the pipeline's dlt working directory (`~/.dlt/pipelines_*`). Before the next run extracts anything, it loads that package first. If the load succeeds, the run continues as usual. If it fails, the pipeline's [`failed_pending_packages`](Configuration#load-packages-left-pending-failed_pending_packages) decides:
+
+| Value | When loading the package again fails |
+|-------|--------------------------------------|
+| `discard_if_safe` (default) | Discard it and extract as usual, unless part of it is already in an `append` table. Then the pipeline fails without extracting and names the table. |
+| `fail` | The pipeline fails without extracting, until the cause is fixed or the run is started with `--discard-failed-pending`. |
+| `discard` | Discard it and extract as usual. A warning names any `append` table that keeps part of it. |
+
+`--discard-failed-pending` sets `discard` for one run. When a pipeline fails this way, the run's output ends with:
+
+```
+Re-run with --discard-failed-pending to discard the load package(s) that failed to load for: api__events
+```
+
+A package whose load fails with a terminal error is discarded on its own, as on any run. With `--orchestrate`, the flag reaches the workers as `SAGA_DISCARD_FAILED_PENDING`; a worker only finds a pending package when its working directory outlives a run (a Cloud Run task's never does).
 
 ---
 
@@ -118,6 +138,7 @@ saga run [OPTIONS]
 | `-f, --force` | off | Force ingest execution |
 | `--start-value-override TEXT` | — | Override incremental start value |
 | `--end-value-override TEXT` | — | Override incremental end value |
+| `--discard-failed-pending` | off | Discard a load package an earlier run left pending if loading it again fails (see [Load packages left pending](#load-packages-left-pending)) |
 | `-y, --yes` | off | Skip confirmation prompts |
 | `-v, --verbose` | off | Enable debug logging |
 | `--profile TEXT` | `default` | Profile name |
@@ -248,6 +269,7 @@ saga worker [OPTIONS]
 | `-f, --force` | — | Force execution |
 | `--start-value-override TEXT` | — | Override incremental start value |
 | `--end-value-override TEXT` | — | Override incremental end value |
+| `--discard-failed-pending` | `SAGA_DISCARD_FAILED_PENDING` | Discard a load package an earlier run left pending if loading it again fails (see [Load packages left pending](#load-packages-left-pending)) |
 | `-v, --verbose` | — | Enable debug logging |
 | `--profile TEXT` | — | Profile name (default: `default`) |
 | `--target TEXT` | — | Target within profile |

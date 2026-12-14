@@ -781,6 +781,30 @@ class TestColumnHintDataType:
 
 
 @pytest.mark.unit
+class TestJsonColumnDefinition:
+    """The static json_column definition tracks what the parser accepts."""
+
+    def _defs(self, tmp_path):
+        from dlt_saga.utility.generate_schemas import generate_schemas
+
+        generate_schemas(tmp_path)
+        data = json.loads((tmp_path / "dlt_common.json").read_text(encoding="utf-8"))
+        return data["$defs"]
+
+    def test_every_accepted_key_is_described(self, tmp_path):
+        from dlt_saga.historize.config import _JSON_COLUMN_KEYS, JSON_COLUMN_TYPES
+
+        properties = self._defs(tmp_path)["json_column"]["properties"]
+        assert set(properties) == _JSON_COLUMN_KEYS
+        assert properties["data_type"]["enum"] == list(JSON_COLUMN_TYPES)
+
+    def test_a_condition_is_a_filter_entry(self, tmp_path):
+        from dlt_saga.utility.filters import FILTER_ENTRY_SCHEMA
+
+        assert self._defs(tmp_path)["filter_entry"] == FILTER_ENTRY_SCHEMA
+
+
+@pytest.mark.unit
 class TestWriteDispositionEnum:
     """The generated write_disposition enum tracks the canonical disposition set,
     so it can't drift from `saga validate` / the docs (regression for #444: the

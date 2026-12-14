@@ -503,6 +503,37 @@ class TestForcePropagation:
         names = {e["name"] for e in env}
         assert "SAGA_FORCE" not in names
 
+    def test_cloud_run_trigger_emits_discard_failed_pending_env_var(self):
+        request = self._run_trigger_with_fake_run_v2(
+            execution_id="x", task_count=1, discard_failed_pending=True
+        )
+        env = request.overrides.container_overrides[0].env
+        names = {e["name"]: e["value"] for e in env}
+        assert names.get("SAGA_DISCARD_FAILED_PENDING") == "true"
+
+    def test_cloud_run_trigger_omits_discard_failed_pending_when_false(self):
+        request = self._run_trigger_with_fake_run_v2(execution_id="x", task_count=1)
+        env = request.overrides.container_overrides[0].env
+        assert "SAGA_DISCARD_FAILED_PENDING" not in {e["name"] for e in env}
+
+    def test_stdout_provider_includes_discard_failed_pending(self, capsys):
+        from dlt_saga.utility.orchestration.providers import StdoutProvider
+
+        StdoutProvider().trigger(
+            execution_id="x", task_count=1, discard_failed_pending=True
+        )
+        out = json.loads(capsys.readouterr().out)
+        assert out["discard_failed_pending"] is True
+
+    def test_worker_reads_discard_failed_pending_from_env(self, monkeypatch):
+        from dlt_saga.cli import _effective_discard_failed_pending
+
+        monkeypatch.delenv("SAGA_DISCARD_FAILED_PENDING", raising=False)
+        assert _effective_discard_failed_pending(False) is False
+        assert _effective_discard_failed_pending(True) is True
+        monkeypatch.setenv("SAGA_DISCARD_FAILED_PENDING", "true")
+        assert _effective_discard_failed_pending(False) is True
+
     def test_cloud_run_trigger_emits_worker_concurrency_env_var(self):
         """worker_concurrency must reach workers via SAGA_WORKER_CONCURRENCY."""
         request = self._run_trigger_with_fake_run_v2(

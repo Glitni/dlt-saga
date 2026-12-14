@@ -362,19 +362,31 @@ class Destination(ABC):
             LoadInfo from the run
 
         A terminal failure while the load is being set up aborts the pending
-        package — see :mod:`dlt_saga.pipelines.load_abort`.
+        package — see :mod:`dlt_saga.pipelines.load_abort`. A load refused by
+        the table's schema contract is discarded — see
+        :mod:`dlt_saga.pipelines.schema_contract`. A data type the destination
+        refuses in the load's file format is reported with the config key that
+        changes the format — see :mod:`dlt_saga.pipelines.loader_file_format`.
 
         Raises:
             MinRowsNotMetError: If *guard* is set and the load is too small.
+            SchemaContractError: If the load violates the schema contract.
+            UnsupportedColumnTypeError: If the destination cannot load a
+                column's data type from the load's file format.
         """
+        from dlt_saga.pipelines import loader_file_format, schema_contract
         from dlt_saga.pipelines.load_abort import abort_after_terminal_load_failure
 
+        schema = schema_contract.prepare_run(pipeline, data)
+        extract_args = {} if schema is None else {"schema": schema}
         try:
             if guard is None:
-                return pipeline.run(data)
-            return guard.run(pipeline, data)
+                return pipeline.run(data, **extract_args)
+            return guard.run(pipeline, data, **extract_args)
         except Exception as exc:
             abort_after_terminal_load_failure(pipeline, exc)
+            schema_contract.raise_on_violation(pipeline, exc)
+            loader_file_format.raise_on_unsupported_type(exc)
             raise
 
     def sync_table_options(self, dataset: str, table: str) -> None:
@@ -1003,6 +1015,59 @@ class Destination(ABC):
             f"{type(self).__name__} does not support selecting an array element "
             f"in a JSON path"
         )
+
+    def json_array_values(
+        self,
+        column_sql: str,
+        path: Tuple[str, ...],
+        element: str,
+        value_sql: str,
+    ) -> str:
+        """Return SQL for an array of ``value_sql`` over the elements of a JSON array.
+
+        The array is the value at ``path`` inside ``column_sql``. Its elements
+        are bound to ``element`` as in :meth:`json_array_first`; the result
+        holds ``value_sql`` of each in array order, leaving out those where it
+        is NULL. When the value at ``path`` is not an array, or the column
+        isn't valid JSON, the result is NULL or empty.
+
+        No portable form exists, so each destination that supports array
+        columns implements it.
+
+        Args:
+            column_sql: SQL expression holding the JSON.
+            path: Object keys from the root to the array; empty when the
+                value itself is the array.
+            element: Identifier to bind each element to.
+            value_sql: Expression on ``element`` to collect.
+        """
+        raise NotImplementedError(
+            f"{type(self).__name__} does not support reading a JSON array into "
+            f"an array column"
+        )
+
+    def array_type(self, element_type: str) -> str:
+        """Return the destination's type for an array of ``element_type``."""
+        return f"ARRAY<{element_type}>"
+
+    def empty_array(self, element_type: str) -> str:
+        """Return SQL for an empty array of ``element_type``, typed as such."""
+        raise NotImplementedError(
+            f"{type(self).__name__} does not implement empty_array"
+        )
+
+    def stored_null(self, type_name: str) -> str:
+        """Return SQL for what a column of ``type_name`` holds after NULL is written.
+
+        A typed NULL, except for a type the destination stores another value
+        for in its place. Reading a column the source no longer has as that
+        value keeps it equal to what earlier runs stored.
+        """
+        return f"CAST(NULL AS {type_name})"
+
+    def array_length(self, array_sql: str) -> str:
+        """Return SQL for the number of elements in ``array_sql``."""
+        return f"ARRAY_LENGTH({array_sql})"
 
     def json_extract_scalar(self, column_sql: str, path: Tuple[str, ...]) -> str:
         """Return SQL extracting the scalar at ``path`` inside a JSON value, as text.

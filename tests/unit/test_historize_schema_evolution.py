@@ -219,6 +219,7 @@ class TestSqlProjection:
         dest.quote_identifier.side_effect = lambda n: f'"{n}"'
         dest.is_pseudo_column.return_value = False
         dest.hash_expression.side_effect = lambda cols: f"HASH({', '.join(cols)})"
+        dest.stored_null.side_effect = lambda t: f"CAST(NULL AS {t})"
         dest.escape_string_literal.side_effect = lambda s: s
         dest.type_name.side_effect = lambda t: t.upper()
         config = HistorizeConfig(

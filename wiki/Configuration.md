@@ -67,6 +67,9 @@ Other ways to avoid repeating yourself: [`dev:` override blocks](#dev-overrides)
 | `primary_key` | string/list | — | Primary key column(s) for merge/historize. Created NOT NULL at ingest |
 | `nullable_key_columns` | string/list | — | `primary_key` column(s) that may be NULL, for a composite key with a legitimately absent part. Kept nullable at ingest and compared null-safe by historize — see [Composite keys with a NULL part](Historize#composite-keys-with-a-null-part) |
 | `min_rows` | int | — | Minimum rows a load must carry. Checked before anything is written; a short load is abandoned with the target left intact and the run failed. Guards `replace` against emptying the table and scd2 against retiring keys that failed to arrive — see [Guarding against short loads](#guarding-against-short-loads-min_rows) |
+| `schema_contract` | string/map | — | What a load may change in the table's schema: `evolve` (default), `freeze`, `discard_row` or `discard_value`, for everything or per `tables` / `columns` / `data_type`. See [Freezing the schema](#freezing-the-schema-schema_contract) |
+| `failed_pending_packages` | string | `discard_if_safe` | What to do with a load package an earlier run left pending when loading it again fails: `discard_if_safe`, `fail` or `discard`. See [Load packages left pending](#load-packages-left-pending-failed_pending_packages) |
+| `loader_file_format` | string | — | File format dlt writes the load in: `parquet` or `jsonl`. Unset uses the destination's default. Needed for nested values on BigQuery. See [Load file format](#load-file-format-loader_file_format) |
 | `partition_column` | string | — | BigQuery partition column |
 | `cluster_columns` | list | — | BigQuery cluster columns (max 4) |
 | `partition_expiration_days` | int | inherited from profile | BigQuery only. Sets `time_partitioning.expiration_ms` on the created table. Honored on first `CREATE TABLE` for both dlt-managed pipelines and `native_load`, and reconciled on every subsequent run — changing or unsetting the value emits `ALTER TABLE ... SET OPTIONS(partition_expiration_days = ...)` against the existing table. Pipeline-level value overrides the profile default. Has no effect on Iceberg tables. |
@@ -94,7 +97,7 @@ Key order doesn't affect behavior, but ordering keys by concern keeps configs sc
 1. **Documentation & selection** — `tags`, `description`, `classification`, `meta`, `persist_docs`
 2. **Ingest** — source connection/query fields, then incremental logic (`incremental`, `incremental_column`, `initial_value`, `dev`)
 3. **Historization & load** — keys (`primary_key`/`merge_key`), `merge_strategy`, `min_rows`, physical-table hints (`partition_column`, `cluster_columns`), `historize`
-4. **Schema** — `columns`
+4. **Schema** — `schema_contract`, `columns`
 
 ### Column Hints
 
@@ -339,6 +342,110 @@ Because the run fails, whatever already alerts you to failed pipelines (`on_pipe
 - `append` and the non-scd2 merge strategies accept `min_rows` too, where it simply means "rows in this load". They have no silent-destruction problem, so it is a data-quality assertion there rather than a safety net.
 - [`native_load`](Native-Load) supports `min_rows` too, but enforces it differently: it bypasses dlt entirely, so instead of checking a staged load it counts the source files before writing. See [Guarding a native_load](Native-Load#guarding-against-short-loads-min_rows) for the cost and the destination support.
 
+### Load packages left pending (`failed_pending_packages`)
+
+A run interrupted between extracting and loading, or a load that failed with an error dlt treats as retryable, leaves a load package behind. The next run loads it before extracting anything. When that load fails again, `failed_pending_packages` decides what happens to the package:
+
+```yaml
+failed_pending_packages: discard_if_safe   # discard_if_safe (default) | fail | discard
+```
+
+- `discard_if_safe` discards it and the run extracts as usual, unless part of the package is already in an `append` table. Those rows would stay behind with nothing to tell them apart, so the run fails instead and names the table. A `merge` table is untouched until the end of a load, and a `replace` table is rewritten by the run itself, so neither keeps part of a discarded package.
+- `fail` never discards: the pipeline fails without extracting until the cause is fixed or the run is started with `--discard-failed-pending`.
+- `discard` always discards, with a warning naming any `append` table that keeps part of the package.
+
+A discarded package is extracted again by the run. `native_load` and historize-only pipelines don't load through dlt and ignore the key. `--discard-failed-pending` on `saga ingest` / `saga run` sets `discard` for one run; see [CLI Reference → Load packages left pending](CLI-Reference#load-packages-left-pending).
+
+### Freezing the schema (`schema_contract`)
+
+By default a load may change the table's schema: a new field in the source becomes a new column, and a value that does not fit its column's type lands in a variant column (`amount__v_text`). `schema_contract` is [dlt's schema contract](https://dlthub.com/docs/general-usage/schema-contracts), set per pipeline or inherited from `saga_project.yml`, and decides what happens instead.
+
+```yaml
+schema_contract: freeze            # one mode for everything
+```
+
+```yaml
+schema_contract:                   # or one mode per entity; an entity left out evolves
+  columns: evolve
+  data_type: freeze
+```
+
+| Entity | What it covers |
+|--------|----------------|
+| `tables` | A new table, such as a nested child table. The pipeline's own table is always created by its first load |
+| `columns` | A new column on an existing table |
+| `data_type` | A value that does not fit its column's type (the variant-column case), or a changed type, nullability or precision of an existing column |
+
+| Mode | What a load that would change the schema does |
+|------|-----------------------------------------------|
+| `evolve` | Changes it. The default |
+| `freeze` | Fails the run before anything is written |
+| `discard_row` | Loads without the rows that would change it |
+| `discard_value` | Loads the rows without the offending values |
+
+A frozen run fails with the entity, table and column, and what to do about it:
+
+```
+Schema contract violated. In schema `shop_orders`: In Table: `orders` Column: `discount` .
+Contract on `columns` with `contract_mode=freeze` is violated. Can't add table column
+`discount` to table `orders` because `columns` are frozen. The load was abandoned before
+writing, so the target is unchanged. To accept the column, declare it under `columns:`
+with a `data_type`.
+```
+
+The refused load is discarded, so the next run extracts from the source again, and the run is recorded as failed like any other.
+
+**Which columns are frozen.** The columns of the table after its first load, plus any added while `columns` could evolve. Three things are always let through:
+
+- A table's first load creates all of its columns, declared or not.
+- A column declared under [`columns:`](#column-hints) with a `data_type` is accepted. This is how a wanted column is added: declare it, and the next load creates it.
+- Columns the framework adds itself (`_dlt_ingested_at` and the other `_dlt_` columns).
+
+```yaml
+schema_contract: freeze
+columns:
+  discount:
+    data_type: decimal       # admits the new column
+```
+
+**Notes.**
+
+- A field that has only ever been NULL has no type yet, so it is not part of the table. Its first real value counts as a new column.
+- A column that disappears from the source is not a violation. It loads as NULL.
+- The contract covers what a load would add or change, not the values themselves. A source that puts the wrong value in the right column still loads if the value fits the type.
+- For sources read as Arrow tables (`database`, CSV and Parquet files) with `data_type` restricted too, a column declared to admit it must carry the `precision` and `scale` the data has where its type has them: a decimal, or an integer narrower than 64 bits. `data_type` compares those, and the failed run's message prints the incoming column with the values to copy. Other types need only `data_type`.
+- `discard_row` and `discard_value` drop data without failing the run, and saga does not report what was dropped. `saga validate` warns about them.
+- With a contract on `tables` or `columns`, each run reads the pipeline's stored schema from the destination once more before loading.
+- [`native_load`](Native-Load) and historize-only pipelines do not load through dlt and ignore the key, so one inherited from `saga_project.yml` does not cover them. `saga validate` warns when such a pipeline's own config sets it. A historized table always follows the columns of its source.
+
+### Load file format (`loader_file_format`)
+
+dlt writes each load to files and has the destination load those. `loader_file_format` picks the format, per pipeline or inherited from `saga_project.yml`. Unset, the destination's default is used, which is parquet on BigQuery and Databricks.
+
+```yaml
+loader_file_format: jsonl          # parquet | jsonl
+```
+
+You need it when a destination cannot load one of the table's data types from the default format. The case that comes up is **nested values on BigQuery**: an array or struct column from a `database` source, or a nested object or list in an API response or a JSON file. BigQuery does not load those from parquet, so the run fails before anything is written and the error names the column and this key:
+
+```
+bigquery cannot load column 'tags' of orders from parquet files: its data type is json (nested values: arrays or objects). Nothing was loaded. Set `loader_file_format: jsonl` on the pipeline to load it from jsonl files.
+```
+
+With `jsonl` the nested values land in `JSON` columns. Add the key and run again: the failed run left nothing behind.
+
+- A table with only flat columns never needs the key. Leave it unset there: jsonl files are larger and slower to load than parquet. The difference is largest for sources read as Arrow tables (`database`, Parquet files), whose rows are converted one by one.
+- A `database` source can keep parquet by turning the nested columns into JSON text in the query. They then land as text columns holding JSON (the example is for a BigQuery source):
+
+  ```yaml
+  query: |
+    SELECT id, TO_JSON_STRING(tags) AS tags, TO_JSON_STRING(detail) AS detail
+    FROM my_dataset.orders
+  ```
+
+- The format is a property of each load, not of the table, so it can be set on a table that already has data.
+- [`native_load`](Native-Load) and historize-only pipelines do not load through dlt and ignore the key.
+
 ### Databricks insert API
 
 On the Databricks destination, `insert_api` selects how rows are written into the Delta table:
@@ -553,6 +660,7 @@ historize:
 | `dedup_window_column` | string | `partition_column` | `insert_only` only: the date or timestamp column a dedup window bounds on. Must be carried into the historized table |
 | `batch_max_rows` | int | unset | `insert_only` only: most source rows processed per statement; a larger run is split into recorded batches. Unset processes a run in one statement |
 | `order_by` | list | `[snapshot_column]` | `scd1` only: columns ranking a key's versions, highest wins. With `track_deletions: true` it must start with `snapshot_column` |
+| `watermark_lookback_hours` | int | unset | `scd1` only: every incremental run also re-reads the rows from this many hours before the watermark, so a row that appears at or below it is still merged (see [Historize](Historize#scd1-latest-version-per-key)) |
 | `snapshot_column` | string | `_dlt_ingested_at` | Column identifying each delivery (a complete snapshot under `delivery: full`); its value becomes `_dlt_valid_from` |
 | `primary_key` | list | inherited | Inherits from top-level `primary_key` |
 | `nullable_key_columns` | list | inherited | Inherits from top-level `nullable_key_columns`; `primary_key` columns compared null-safe and exempt from the NULL-key guard |
@@ -563,7 +671,7 @@ historize:
 | `cluster_columns` | list | — | Cluster the output table |
 | `delivery` | string | `full` | `full`: each snapshot is a complete copy of the source; `incremental`: each holds only the records sent in it (no deletion or gap detection) |
 | `track_deletions` | bool | `true` (`scd2`, `full`) | Detect rows deleted between snapshots (`scd1`: opt-in, flags the key's row). Requires `delivery: full` |
-| `json_columns` | map | — | Typed columns extracted from a JSON source column, keyed by output name: `{column, path, data_type}` — see [Historize](Historize#columns-from-a-json-source-column) |
+| `json_columns` | map | — | Typed columns extracted from a JSON source column, keyed by output name: `{column, path, data_type, array, when}` — see [Historize](Historize#columns-from-a-json-source-column) |
 | `detect_failed_casts` | bool | `false` | Warn about `json_columns` values that are present but don't convert to their `data_type`. Reads the JSON columns of the processed rows a second time |
 | `table_format` | string | inherited | Table format override for this pipeline's historized table |
 | `schema_name` | string | — | Write the historized table to a different schema (used directly in prod, sandbox-composed in dev). Legacy alias: `output_schema` |

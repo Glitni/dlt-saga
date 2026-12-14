@@ -213,6 +213,15 @@ class FilterSpec:
     def path_str(self) -> Optional[str]:
         return format_json_path(self.path) if self.path else None
 
+    def definition(self) -> Dict[str, Any]:
+        """The filter as its config mapping, with defaults spelled out."""
+        return {
+            "column": self.column,
+            "path": json_path_definition(self.path) if self.path else None,
+            "op": self.op,
+            "value": self.value,
+        }
+
 
 def parse_filters(raw: Any, context: Optional[str] = None) -> List[FilterSpec]:
     """Parse the YAML ``filters:`` block.

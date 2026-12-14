@@ -27,7 +27,10 @@ from dlt_saga.pipeline_config import PipelineConfig
 from dlt_saga.utility.cli.common import get_config_source
 from dlt_saga.utility.cli.context import get_execution_context
 from dlt_saga.utility.cli.logging import bind_log_context, log_context
-from dlt_saga.utility.cli.reporting import summarize_load_info
+from dlt_saga.utility.cli.reporting import (
+    summarize_historize_run,
+    summarize_load_info,
+)
 from dlt_saga.utility.collisions import TargetCollisionError, check_target_collisions
 from dlt_saga.utility.dataframe_libs import preload_dataframe_libs
 from dlt_saga.utility.env import get_env
@@ -235,22 +238,7 @@ def _run_historize_safe(
             result = runner.run()
 
             if result["status"] == "completed":
-                mode = result["mode"]
-                duration = result.get("duration", 0)
-                timings = result.get("timings", {})
-                timing_parts = ", ".join(f"{k}: {v:.1f}s" for k, v in timings.items())
-                detail = (
-                    "all snapshots"
-                    if mode == "full_reprocess"
-                    else f"{result['snapshots_processed']} snapshot(s)"
-                )
-                stats_parts = []
-                if result.get("new_or_changed_rows"):
-                    stats_parts.append(f"{result['new_or_changed_rows']} rows")
-                if result.get("deleted_rows"):
-                    stats_parts.append(f"{result['deleted_rows']} deletions")
-                stats_str = f", {', '.join(stats_parts)}" if stats_parts else ""
-                msg = f"{pipeline_config.pipeline_name}: {mode} ({detail}{stats_str}, {duration:.1f}s [{timing_parts}])"
+                msg = summarize_historize_run(pipeline_config.pipeline_name, result)
                 logger.info("%s %s", log_prefix, msg)
                 fire_pipeline_complete(pipeline_config, "historize", result)
                 return None
@@ -370,6 +358,7 @@ def run_orchestrator_mode(
     end_value_override: Optional[str] = None,
     force: bool = False,
     workers: Optional[int] = None,
+    discard_failed_pending: bool = False,
 ):
     """Run in orchestrator mode: create execution plan and trigger workers.
 
@@ -382,6 +371,9 @@ def run_orchestrator_mode(
             bypass change detection. (``full_refresh`` deliberately is *not*
             propagated — it requires interactive confirmation and must run
             from a local orchestrator.)
+        discard_failed_pending: Forwarded to the trigger as
+            ``SAGA_DISCARD_FAILED_PENDING``, for workers whose dlt working
+            directory outlives a run.
         workers: Per-task concurrency cap. Forwarded to workers as
             ``SAGA_WORKER_CONCURRENCY`` so multi-pipeline ``task_group``s
             don't fan out to as many threads as they have pipelines.
@@ -453,6 +445,7 @@ def run_orchestrator_mode(
             command=command,
             debug=debug_logging,
             force=force,
+            discard_failed_pending=discard_failed_pending,
             worker_concurrency=resolved_workers,
             job_labels=user_job_labels(),
         )

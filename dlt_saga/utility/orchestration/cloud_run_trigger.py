@@ -55,6 +55,7 @@ class CloudRunJobTrigger:
         force: bool = False,
         worker_concurrency: Optional[int] = None,
         job_labels: Optional[Dict[str, str]] = None,
+        discard_failed_pending: bool = False,
     ) -> str:
         """Trigger a Cloud Run Job execution with specified task count.
 
@@ -72,6 +73,8 @@ class CloudRunJobTrigger:
             job_labels: Forwarded as ``SAGA_JOB_LABELS`` (a JSON object) so
                 workers tag their warehouse jobs with the orchestrator's
                 project-declared labels.
+            discard_failed_pending: Forwarded as
+                ``SAGA_DISCARD_FAILED_PENDING=true``.
 
         Returns:
             execution_name: Full resource name of the created execution
@@ -100,6 +103,11 @@ class CloudRunJobTrigger:
 
         if force:
             env_vars.append(run_v2.EnvVar(name="SAGA_FORCE", value="true"))
+
+        if discard_failed_pending:
+            env_vars.append(
+                run_v2.EnvVar(name="SAGA_DISCARD_FAILED_PENDING", value="true")
+            )
 
         if worker_concurrency is not None:
             env_vars.append(

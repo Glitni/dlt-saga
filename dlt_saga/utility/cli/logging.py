@@ -298,6 +298,27 @@ class _DatabricksSqlFilter(logging.Filter):
         return not any(msg.startswith(s) for s in self._SUPPRESSED)
 
 
+class _DltFileFormatFilter(logging.Filter):
+    """Keep dlt's own lines about the load's file format off the console.
+
+    A refused data type is logged once per column, advising a dlt setting,
+    before dlt raises; the run then fails with saga's message naming the config
+    key. The writer warning repeats on every run of a pipeline whose
+    ``loader_file_format`` was set on purpose.
+    """
+
+    _FILE_ONLY = (
+        "cannot load `data_type=",
+        "native writer could not be found",
+    )
+
+    def filter(self, record):
+        if record.name != "dlt":
+            return True
+        message = record.getMessage()
+        return not any(text in message for text in self._FILE_ONLY)
+
+
 # ---------------------------------------------------------------------------
 # File logging (dbt-style: full DEBUG to logs/, narrow INFO to terminal)
 # ---------------------------------------------------------------------------
@@ -479,6 +500,7 @@ def configure_cli_logging() -> None:
     console.addFilter(redaction_filter)
     console.addFilter(context_filter)
     console.addFilter(_FileOnlyFilter())
+    console.addFilter(_DltFileFormatFilter())
 
     root.addHandler(console)
     _console_handler = console

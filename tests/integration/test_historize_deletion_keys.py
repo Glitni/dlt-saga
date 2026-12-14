@@ -426,6 +426,34 @@ class TestScd1:
         _run(dest, strategy="scd1", full_refresh=True)
         assert self._flags(dest) == {1: False, 2: True}
 
+    def test_lookback_rereading_a_deleted_keys_rows_keeps_it_deleted(self, dest):
+        settings = {"strategy": "scd1", "watermark_lookback_hours": 48}
+        _load(dest, D1, [(1, "new", D1), (2, "new", D1)])
+        _run(dest, **settings)
+        _load(dest, D2, [(1, "paid", D2)])
+        _sweep(dest, S2, [1])
+        _run(dest, **settings)
+        assert self._flags(dest) == {1: False, 2: True}
+
+        stats = _run(dest, **settings)
+
+        assert (stats["new_or_changed_rows"], stats["deleted_rows"]) == (0, 0)
+        assert self._flags(dest) == {1: False, 2: True}
+
+    def test_sweep_is_applied_by_a_lookback_run_with_nothing_new(self, dest):
+        settings = {"strategy": "scd1", "watermark_lookback_hours": 48}
+        _load(dest, D1, [(1, "new", D1), (2, "new", D1)])
+        _run(dest, **settings)
+        _load(dest, D2, [(1, "paid", D2)])
+        _run(dest, **settings)
+        _sweep(dest, S2, [1])
+
+        stats = _run(dest, **settings)
+
+        assert stats["snapshots_processed"] == 0
+        assert stats["deleted_rows"] == 1
+        assert self._flags(dest) == {1: False, 2: True}
+
 
 class TestKeyTableProblems:
     def test_missing_key_column_is_named(self, dest):

@@ -11,6 +11,7 @@ from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional, Tuple
 
 from dlt_saga.utility.filters import (
+    FilterSpec,
     JsonPath,
     json_path_definition,
     parse_filters,
@@ -32,7 +33,7 @@ DELIVERIES = ("full", "incremental")
 # it); ``json`` keeps the value as a JSON document in the destination's JSON
 # type.
 JSON_COLUMN_TYPES = ("text", "bigint", "double", "bool", "timestamp", "date", "json")
-_JSON_COLUMN_KEYS = {"column", "path", "data_type"}
+_JSON_COLUMN_KEYS = {"column", "path", "data_type", "array", "when"}
 _DELETION_KEY_KEYS = {"pipeline", "scope", "max_deleted_fraction"}
 _DELETION_SCOPE_KEYS = {"column"}
 
@@ -45,23 +46,41 @@ class JsonColumn:
     column: str
     path: JsonPath
     data_type: str = "text"
+    # The path leads to a JSON array, and the column is an array holding each
+    # of its elements as ``data_type``.
+    array: bool = False
+    # Conditions on the source row, all of which must hold for the value to
+    # be read; the column is NULL (an empty array, for ``array``) on any other
+    # row.
+    when: Tuple[FilterSpec, ...] = ()
 
     @property
     def is_document(self) -> bool:
-        """Whether the entry keeps the value as a JSON document (``json``).
-
-        Such a column can't be compared, ordered or grouped on every
-        destination, so it is a value column only.
-        """
+        """Whether the entry keeps each value as a JSON document (``json``)."""
         return self.data_type == "json"
+
+    @property
+    def is_value_only(self) -> bool:
+        """Whether the column can only be carried, never compared.
+
+        A JSON document or an array can't be compared, ordered or grouped on
+        every destination.
+        """
+        return self.is_document or self.array
 
     def definition(self) -> List[Any]:
         """What the entry reads and converts, with defaults spelled out.
 
         The config fingerprint stores it per output name, so redefining an
-        entry is told apart from adding or removing one.
+        entry is told apart from adding or removing one. ``array`` and
+        ``when`` show only when set, so an entry without them is stored as it
+        was before the keys existed.
         """
-        return [self.column, json_path_definition(self.path), self.data_type]
+        data_type = f"array<{self.data_type}>" if self.array else self.data_type
+        definition = [self.column, json_path_definition(self.path), data_type]
+        if self.when:
+            definition.append([condition.definition() for condition in self.when])
+        return definition
 
 
 def parse_json_columns(
@@ -70,20 +89,21 @@ def parse_json_columns(
     """Parse and validate the ``historize.json_columns`` mapping.
 
     Args:
-        raw: The mapping from YAML (output name → ``{column, path, data_type}``).
+        raw: The mapping from YAML (output name →
+            ``{column, path, data_type, array, when}``).
         reserved: Lower-cased names an output column may not take, beyond the
             framework's system columns.
 
     Raises:
-        ValueError: Malformed entry, unknown key or type, or a duplicate or
-            reserved output name.
+        ValueError: Malformed entry, unknown key or type, a duplicate or
+            reserved output name, or a ``when`` reading another entry.
     """
     if raw is None:
         return ()
     if not isinstance(raw, dict):
         raise ValueError(
             "historize.json_columns must be a mapping of output column name to "
-            f"{{column, path, data_type}}, got {type(raw).__name__}"
+            f"{{column, path, data_type, array, when}}, got {type(raw).__name__}"
         )
     taken = {c.lower() for c in HISTORIZE_SYSTEM_COLUMNS | {SNAPSHOT_ALIAS}}
     taken |= reserved or set()
@@ -105,6 +125,15 @@ def parse_json_columns(
             )
         seen[name.lower()] = name
         specs.append(_parse_json_column(name, entry, label))
+    for spec in specs:
+        for condition in spec.when:
+            if condition.column.lower() in seen:
+                raise ValueError(
+                    f"historize.json_columns.{spec.name}: 'when' reads "
+                    f"'{condition.column}', which is a json_columns entry. A "
+                    f"condition reads a column of the source; give it a 'path' "
+                    f"to read a value inside a JSON column"
+                )
     return tuple(specs)
 
 
@@ -112,7 +141,7 @@ def _parse_json_column(name: str, entry: Any, label: str) -> JsonColumn:
     if not isinstance(entry, dict):
         raise ValueError(
             f"{label}: must be a mapping with 'column', 'path' (and optionally "
-            f"'data_type'), got {type(entry).__name__}"
+            f"'data_type', 'array', 'when'), got {type(entry).__name__}"
         )
     unknown = sorted(set(entry) - _JSON_COLUMN_KEYS)
     if unknown:
@@ -137,7 +166,32 @@ def _parse_json_column(name: str, entry: Any, label: str) -> JsonColumn:
             f"{label}: data_type must be one of {', '.join(JSON_COLUMN_TYPES)}, "
             f"got '{data_type}'"
         )
-    return JsonColumn(name=name, column=column, path=path, data_type=data_type)
+    array = entry.get("array", False)
+    if not isinstance(array, bool):
+        raise ValueError(f"{label}: 'array' must be true or false, got {array!r}")
+    return JsonColumn(
+        name=name,
+        column=column,
+        path=path,
+        data_type=data_type,
+        array=array,
+        when=_parse_when(entry.get("when"), label),
+    )
+
+
+def _parse_when(raw: Any, label: str) -> Tuple[FilterSpec, ...]:
+    """Parse an entry's ``when``: one filter mapping, or a list of them."""
+    if raw is None:
+        return ()
+    conditions = parse_filters(
+        [raw] if isinstance(raw, dict) else raw, context=f"{label}.when"
+    )
+    if not conditions:
+        raise ValueError(
+            f"{label}: 'when' must hold at least one condition "
+            f"({{column, path, op, value}}, as in filters)"
+        )
+    return tuple(conditions)
 
 
 @dataclass(frozen=True)
@@ -292,6 +346,30 @@ class HistorizeConfig:
                 "one on every column replaces it, so re-processing a corrected "
                 "source row takes effect."
             )
+        },
+    )
+
+    watermark_lookback_hours: Optional[int] = field(
+        default=None,
+        metadata={
+            "description": (
+                "strategy: scd1 only. How far behind the watermark (the highest "
+                "snapshot_column value already processed) an incremental run "
+                "starts reading. Unset (default): only rows above the "
+                "watermark are read, so a row that becomes visible in the "
+                "source with a snapshot_column value at or below it is never "
+                "merged. Set to N: every incremental run also re-reads the "
+                "rows from N hours before the watermark, and such a row is "
+                "merged if it outranks the stored version of its key. Rows "
+                "already merged write nothing. For a source whose rows can "
+                "appear out of snapshot_column order and that has no "
+                "arrival_column for late-arrival detection, such as a table "
+                "fed by a stream. Every incremental run then reads that "
+                "stretch of the source again, also when nothing is new. Size "
+                "it from how far behind the newest row a late one can appear. "
+                "Changing it needs no rebuild."
+            ),
+            "minimum": 1,
         },
     )
 
@@ -701,9 +779,9 @@ class HistorizeConfig:
         metadata={
             "description": (
                 "Typed columns extracted from a JSON column of the source, keyed "
-                "by output column name: {column, path, data_type}. 'column' "
-                "and 'path' (dotted string or list, as in filters) are required; "
-                "'data_type' defaults to text. A path in list form may hold a "
+                "by output column name: {column, path, data_type, array, when}. "
+                "'column' and 'path' (dotted string or list, as in filters) are "
+                "required; 'data_type' defaults to text. A path in list form may hold a "
                 "selector ({path, op, value}) in place of a key: it picks the "
                 "first element of the array at that position whose value at the "
                 "selector's path satisfies the comparison, and the rest of the "
@@ -711,18 +789,30 @@ class HistorizeConfig:
                 "scalar unquoted, an object or array as its JSON text; bigint, "
                 "double, bool, timestamp and date convert that text; json keeps "
                 "the value as a JSON document in the destination's JSON type "
-                "(JSON on BigQuery and DuckDB, STRING on Databricks). They are "
+                "(JSON on BigQuery and DuckDB, STRING on Databricks). 'array: "
+                "true' reads the JSON array at the path into an array column "
+                "whose elements are converted to data_type, in the array's "
+                "order: elements that are JSON null or don't convert are left "
+                "out, and anything but an array at the path gives an empty "
+                "array, never NULL. They are "
                 "added to the source's columns — the JSON column itself is "
                 "still carried — and can be used like any source column "
                 "(primary_key, order_by, partition_column, cluster_columns, "
-                "filters, columns), except that a json entry is a value column "
-                "only: it can't be a key, snapshot, order_by, partition or "
-                "cluster column, or compared by a filter without a path. A "
+                "filters, columns), except that a json or array entry is a "
+                "value column only: it can't be a key, snapshot, order_by, "
+                "partition or cluster column, a json entry can't be compared "
+                "by a filter without a path, and an array entry can't be "
+                "filtered on. A "
                 "missing path, JSON null, or a value that doesn't convert "
                 "yields NULL; values that fail to convert are warned about. "
+                "'when' (optional) is one filter mapping or a list of them "
+                "({column, path, op, value}, as in filters, AND-joined) read "
+                "from the source's own columns: the value is extracted only on "
+                "rows where every condition holds, and is NULL (an empty array "
+                "under array) on the rest. "
                 "Adding or removing an entry is a schema change on the "
-                "historized table; redefining an existing entry (column, path "
-                "or data_type) requires a full refresh."
+                "historized table; redefining an existing entry (column, path, "
+                "data_type, array or when) requires a full refresh."
             ),
             "$ref": "dlt_common.json#/$defs/json_column",
         },
@@ -816,7 +906,7 @@ class HistorizeConfig:
             },
         )
         self._validate_exclude_columns()
-        self._validate_json_document_columns()
+        self._validate_value_only_json_columns()
         self._validate_deletion_keys()
 
     @property
@@ -1001,6 +1091,7 @@ class HistorizeConfig:
         Refused rather than ignored, so a config never reads as doing something
         it doesn't.
         """
+        self._validate_watermark_lookback()
         if self.is_insert_only:
             self._validate_insert_only_options()
             return
@@ -1073,6 +1164,26 @@ class HistorizeConfig:
                 raise ValueError(
                     f"historize.{key} is not supported with strategy: scd1 — {reason}"
                 )
+
+    def _validate_watermark_lookback(self) -> None:
+        """Reject ``watermark_lookback_hours`` outside scd1, or below one hour.
+
+        Re-reading rows is only free of side effects where a run ranks them
+        against the stored row; scd2 would have to rewind and replay.
+        """
+        hours = self.watermark_lookback_hours
+        if hours is None:
+            return
+        if not self.is_scd1:
+            raise ValueError(
+                "historize.watermark_lookback_hours only applies to strategy: "
+                "scd1. Remove it, or set strategy: scd1."
+            )
+        if isinstance(hours, bool) or not isinstance(hours, int) or hours < 1:
+            raise ValueError(
+                f"historize.watermark_lookback_hours must be an integer of at "
+                f"least 1, got {hours!r}"
+            )
 
     def _reject_insert_only_options(self) -> None:
         """Reject the keys that only tune an insert_only run."""
@@ -1211,22 +1322,24 @@ class HistorizeConfig:
                 f"from exclude_columns or from the other setting."
             )
 
-    def _json_document_columns(self) -> set:
-        """Lower-cased output names of the ``data_type: json`` entries."""
+    def _value_only_json_columns(self) -> Dict[str, JsonColumn]:
+        """The ``data_type: json`` and ``array`` entries, by lower-cased output name."""
         return {
-            spec.name.lower() for spec in self._json_column_specs if spec.is_document
+            spec.name.lower(): spec
+            for spec in self._json_column_specs
+            if spec.is_value_only
         }
 
-    def _validate_json_document_columns(self) -> None:
-        """Refuse settings that compare, order or group on a ``json`` entry.
+    def _validate_value_only_json_columns(self) -> None:
+        """Refuse settings that compare, order or group on a ``json`` or ``array`` entry.
 
-        A JSON document can't be compared on every destination (BigQuery's
-        ``JSON`` has no equality, ordering or clustering), so such an entry
+        Neither can be compared on every destination (BigQuery's ``JSON`` and
+        ``ARRAY`` have no equality, ordering or clustering), so such an entry
         is a value column only. Keys are checked in ``validate()``, once
         ``primary_key`` may have been inherited.
         """
-        documents = self._json_document_columns()
-        if not documents:
+        value_only = self._value_only_json_columns()
+        if not value_only:
             return
         conflicts = []
         for attr in (
@@ -1238,21 +1351,24 @@ class HistorizeConfig:
         ):
             value = getattr(self, attr)
             columns = [value] if isinstance(value, str) else value or []
-            conflicts += [(attr, c) for c in columns if c.lower() in documents]
-        # The filter grammar has one reader; a null check doesn't compare.
+            conflicts += [(attr, c) for c in columns if c.lower() in value_only]
         for spec in parse_filters(self.filters, context="historize.filters"):
-            if spec.path or spec.column.lower() not in documents:
+            entry = value_only.get(spec.column.lower())
+            if entry is None:
                 continue
-            if spec.op not in ("is_null", "is_not_null"):
+            # An array is never NULL and has no path to read inside it; a
+            # document can be null-checked, or read at a path.
+            readable = spec.path or spec.op in ("is_null", "is_not_null")
+            if entry.array or not readable:
                 conflicts.append(("filters", spec.column))
         if conflicts:
             listed = ", ".join(f"'{col}' ({attr})" for attr, col in conflicts)
             raise ValueError(
-                f"historize.json_columns entries with data_type: json hold a JSON "
-                f"document, which can't be compared, ordered or clustered on: "
-                f"{listed}. Extract the scalar you need as its own entry (a "
-                f"filter can also read a path inside the column), or declare a "
-                f"scalar data_type."
+                f"historize.json_columns entries with data_type: json or array: "
+                f"true hold a JSON document or an array, which can't be compared, "
+                f"ordered or clustered on: {listed}. Extract the scalar you need "
+                f"as its own entry (a filter can also read a path inside a json "
+                f"entry or the source column)."
             )
 
     def is_nullable_key(self, column: str) -> bool:
@@ -1377,12 +1493,14 @@ class HistorizeConfig:
                 f"{excluded_keys}: every version is identified by its key."
             )
 
-        documents = self._json_document_columns()
-        document_keys = [pk for pk in self.primary_key or [] if pk.lower() in documents]
-        if document_keys:
+        value_only = self._value_only_json_columns()
+        value_only_keys = [
+            pk for pk in self.primary_key or [] if pk.lower() in value_only
+        ]
+        if value_only_keys:
             raise ValueError(
-                f"primary_key column(s) {document_keys} are json_columns entries "
-                f"with data_type: json. A JSON document can't be compared, so it "
-                f"can't identify a key; extract the scalar you need as its own "
-                f"entry."
+                f"primary_key column(s) {value_only_keys} are json_columns entries "
+                f"with data_type: json or array: true. A JSON document or an "
+                f"array can't be compared, so it can't identify a key; extract "
+                f"the scalar you need as its own entry."
             )
