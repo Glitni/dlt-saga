@@ -707,7 +707,12 @@ class BigQueryDestination(BigQueryBaseDestination):
         return super().temporal_literal_keyword(column_type)
 
     def safe_cast(self, expression: str, dlt_type: str) -> str:
-        return f"SAFE_CAST({expression} AS {self.dlt_type_to_native(dlt_type)})"
+        native_type = self.dlt_type_to_native(dlt_type)
+        if native_type == "TIMESTAMP":
+            # The cast rejects more than six fractional digits, so the rest
+            # are dropped rather than the whole value.
+            expression = f"REGEXP_REPLACE({expression}, r'(\\.\\d{{6}})\\d+', r'\\1')"
+        return f"SAFE_CAST({expression} AS {native_type})"
 
     def json_extract_text(
         self, column_sql: str, path: Tuple[str, ...], column_type: str
