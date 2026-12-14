@@ -566,9 +566,20 @@ class TestDialects:
         assert dest.json_extract_scalar("`p`", ("content-type", 'q"k')) == (
             'JSON_VALUE(`p`, \'$."content-type"."q\\\\"k"\')'
         )
-        assert dest.safe_cast("x", "timestamp") == "SAFE_CAST(x AS TIMESTAMP)"
         assert dest.safe_cast("x", "text") == "SAFE_CAST(x AS STRING)"
         assert dest.dlt_type_to_native("json") == "JSON"
+
+    def test_bigquery_timestamp_cast_drops_digits_beyond_microseconds(self):
+        """BigQuery refuses a seventh fractional digit, which would NULL the value."""
+        pytest.importorskip("google.cloud.bigquery")
+        from dlt_saga.destinations.bigquery.destination import BigQueryDestination
+
+        dest = BigQueryDestination.__new__(BigQueryDestination)
+        dest.config = MagicMock()
+        assert dest.safe_cast("x", "timestamp") == (
+            r"SAFE_CAST(REGEXP_REPLACE(x, r'(\.\d{6})\d+', r'\1') AS TIMESTAMP)"
+        )
+        assert dest.safe_cast("x", "date") == "SAFE_CAST(x AS DATE)"
 
     def test_bigquery_reads_a_json_column_and_a_string_apart(self):
         """JSON_QUERY keeps the input's type, so the two need different SQL."""
