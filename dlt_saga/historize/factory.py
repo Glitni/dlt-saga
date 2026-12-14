@@ -471,4 +471,41 @@ def build_historize_runner(
         partial_refresh=partial_refresh,
         historize_from=historize_from,
         log_prefix=log_prefix,
+        deletion_key_tables=resolve_deletion_key_tables(historize_config),
     )
+
+
+def resolve_deletion_key_tables(
+    historize_config: HistorizeConfig,
+) -> Dict[str, Tuple[str, str]]:
+    """Resolve each ``deletion_keys`` pipeline to the ``(schema, table)`` it loads.
+
+    Read from the project's enabled configs, so the names follow the active
+    environment like any pipeline's. A pipeline that isn't one of them is left
+    out; the runner refuses the run naming it.
+    """
+    if not historize_config.deletion_key_specs:
+        return {}
+
+    from dlt_saga.utility.cli.common import get_config_source
+    from dlt_saga.utility.collisions import discover_enabled_configs
+    from dlt_saga.utility.deletion_keys import key_pipeline_problems
+
+    configs = discover_enabled_configs(get_config_source()) or []
+    by_name = {config.pipeline_name: config for config in configs}
+    problems = [
+        problem
+        for source in historize_config.deletion_key_specs
+        if source.pipeline in by_name
+        for problem in key_pipeline_problems(by_name[source.pipeline])
+    ]
+    if problems:
+        raise ValueError("; ".join(problems))
+    return {
+        source.pipeline: (
+            by_name[source.pipeline].schema_name,
+            by_name[source.pipeline].table_name,
+        )
+        for source in historize_config.deletion_key_specs
+        if source.pipeline in by_name
+    }
