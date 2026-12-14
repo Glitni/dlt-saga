@@ -468,6 +468,204 @@ class TestDocuments:
         assert _target_types(dest)["tenant"] == "JSON"
 
 
+ARRAY_COLUMNS = {
+    "tags": {"column": "payload", "path": "tags", "array": True},
+    "scores": {
+        "column": "payload",
+        "path": "meta.scores",
+        "data_type": "bigint",
+        "array": True,
+    },
+}
+
+
+@pytest.mark.integration
+class TestArrays:
+    """``array: true`` reads a JSON array into an array column of ``data_type``."""
+
+    @pytest.mark.parametrize("source_table", [SOURCE_TABLE, JSON_SOURCE_TABLE])
+    def test_elements_typed_and_in_order(self, dest, source_table):
+        payload = {"tags": ["b", "a", "b"], "meta": {"scores": [3, 1]}}
+        _insert(dest, [(1, payload, "2026-01-01", 1)], source_table)
+        _run(dest, json_columns=ARRAY_COLUMNS, source_table=source_table)
+
+        (row,) = _rows(dest)
+        assert row["tags"] == ["b", "a", "b"]
+        assert row["scores"] == [3, 1]
+        types = _target_types(dest)
+        assert (types["tags"], types["scores"]) == ("VARCHAR[]", "BIGINT[]")
+
+    def test_no_array_at_the_path_is_an_empty_array(self, dest):
+        _insert(
+            dest,
+            [
+                (1, {"tags": "plain"}, "2026-01-01", 1),
+                (2, {"tags": {"a": 1}}, "2026-01-01", 2),
+                (3, {"tags": None}, "2026-01-01", 3),
+                (4, {}, "2026-01-01", 4),
+                (5, "not json", "2026-01-01", 5),
+                (6, None, "2026-01-01", 6),
+                (7, {"tags": []}, "2026-01-01", 7),
+            ],
+        )
+        _run(dest, json_columns=ARRAY_COLUMNS)
+        assert [r["tags"] for r in _rows(dest)] == [[]] * 7
+
+    def test_null_and_unconvertible_elements_are_left_out(self, dest, caplog):
+        payload = {"tags": ["a", None, 5], "meta": {"scores": [1, "many", None, 2]}}
+        _insert(dest, [(1, payload, "2026-01-01", 1)])
+        with caplog.at_level(logging.WARNING):
+            _run(dest, json_columns=ARRAY_COLUMNS, detect_failed_casts=True)
+
+        (row,) = _rows(dest)
+        assert row["tags"] == ["a", "5"]
+        assert row["scores"] == [1, 2]
+        warned = [r.getMessage() for r in caplog.records if "don't convert" in r.msg]
+        assert len(warned) == 1
+        assert "'scores'" in warned[0] and "left out of the array" in warned[0]
+
+    def test_a_null_element_alone_is_not_a_failed_conversion(self, dest, caplog):
+        _insert(dest, [(1, {"meta": {"scores": [1, None]}}, "2026-01-01", 1)])
+        with caplog.at_level(logging.WARNING):
+            _run(dest, json_columns=ARRAY_COLUMNS, detect_failed_casts=True)
+        assert not [r for r in caplog.records if "don't convert" in r.getMessage()]
+
+    @pytest.mark.parametrize("source_table", [SOURCE_TABLE, JSON_SOURCE_TABLE])
+    def test_json_elements_are_documents(self, dest, source_table):
+        columns = {
+            "authors": {
+                "column": "payload",
+                "path": "authors",
+                "data_type": "json",
+                "array": True,
+            }
+        }
+        payload = {"authors": [{"id": 1, "name": "A"}, None, "plain"]}
+        _insert(dest, [(1, payload, "2026-01-01", 1)], source_table)
+        _run(dest, json_columns=columns, source_table=source_table)
+
+        (row,) = _rows(dest)
+        assert [json.loads(a) for a in row["authors"]] == [
+            {"id": 1, "name": "A"},
+            "plain",
+        ]
+        assert _target_types(dest)["authors"] == "JSON[]"
+
+    def test_array_inside_a_selected_element(self, dest):
+        columns = {
+            "article_tags": {
+                "column": "payload",
+                "path": ["data", _ARTICLE, "data", "tags"],
+                "array": True,
+            }
+        }
+        _insert(
+            dest,
+            [
+                (
+                    1,
+                    _tagged(("vendor/article/1", {"tags": ["x", "y"]})),
+                    "2026-01-01",
+                    1,
+                ),
+                (2, _tagged(("vendor/page/1", {"tags": ["z"]})), "2026-01-01", 2),
+            ],
+        )
+        _run(dest, json_columns=columns)
+        assert [r["article_tags"] for r in _rows(dest)] == [["x", "y"], []]
+
+    def test_when_leaves_an_empty_array(self, dest):
+        columns = {
+            "tags": {
+                **ARRAY_COLUMNS["tags"],
+                "when": {"column": "landing_offset", "value": 1},
+            }
+        }
+        _insert(
+            dest,
+            [
+                (1, {"tags": ["a"]}, "2026-01-01", 1),
+                (2, {"tags": ["b"]}, "2026-01-01", 2),
+            ],
+        )
+        _run(dest, json_columns=columns)
+        assert [r["tags"] for r in _rows(dest)] == [["a"], []]
+
+    def test_versions_open_on_a_changed_array_only(self, dest):
+        settings = {
+            "json_columns": ARRAY_COLUMNS,
+            "exclude_columns": ["payload"],
+            "ignore_columns": ["landing_offset"],
+            "delivery": "incremental",
+        }
+        _insert(dest, [(1, {"tags": ["a", "b"], "n": 1}, "2026-01-01", 1)])
+        _run(dest, **settings)
+        _insert(dest, [(1, {"tags": ["a", "b"], "n": 2}, "2026-01-02", 2)])
+        _insert(dest, [(2, {"n": 1}, "2026-01-02", 3)])
+        _run(dest, **settings)
+        _insert(dest, [(2, {"n": 2}, "2026-01-03", 4)])
+        _run(dest, **settings)
+        assert [(r["landing_key"], r["tags"]) for r in _rows(dest)] == [
+            (1, ["a", "b"]),
+            (2, []),
+        ]
+
+        _insert(dest, [(1, {"tags": ["b", "a"]}, "2026-01-04", 5)])
+        _run(dest, **settings)
+        assert [r["tags"] for r in _rows(dest) if r["landing_key"] == 1] == [
+            ["a", "b"],
+            ["b", "a"],
+        ]
+
+    def test_adding_an_array_entry_adds_the_column(self, dest):
+        _insert(dest, [(1, {"tags": ["a"]}, "2026-01-01", 1)])
+        _run(dest, json_columns={"tags": ARRAY_COLUMNS["tags"]})
+        _insert(dest, [(1, {"tags": ["a"], "meta": {"scores": [7]}}, "2026-01-02", 2)])
+        _run(dest, json_columns=ARRAY_COLUMNS)
+
+        assert _target_types(dest)["scores"] == "BIGINT[]"
+        assert [r["scores"] for r in _rows(dest)] == [None, [7]]
+
+    def test_removing_an_array_entry_keeps_its_history(self, dest):
+        settings = {
+            "exclude_columns": ["payload"],
+            "ignore_columns": ["landing_offset"],
+        }
+        _insert(dest, [(1, {"tags": ["a"], "meta": {"scores": [7]}}, "2026-01-01", 1)])
+        _run(dest, json_columns=ARRAY_COLUMNS, **settings)
+
+        only_tags = {"tags": ARRAY_COLUMNS["tags"]}
+        _insert(dest, [(1, {"tags": ["a"]}, "2026-01-02", 2)])
+        _run(dest, json_columns=only_tags, **settings)
+        _insert(dest, [(1, {"tags": ["a"]}, "2026-01-03", 3)])
+        _run(dest, json_columns=only_tags, **settings)
+        assert [r["scores"] for r in _rows(dest)] == [[7], None]
+
+    def test_switching_an_entry_to_an_array_needs_full_refresh(self, dest):
+        scalar = {"tags": {"column": "payload", "path": "tags"}}
+        _insert(dest, [(1, {"tags": ["a"]}, "2026-01-01", 1)])
+        _run(dest, json_columns=scalar)
+        _insert(dest, [(1, {"tags": ["a", "b"]}, "2026-01-02", 2)])
+
+        as_array = {"tags": ARRAY_COLUMNS["tags"]}
+        stats = _runner(dest, json_columns=as_array).run()
+        assert stats["status"] == "failed"
+        assert "json_columns.tags" in stats["error"]
+        assert "--full-refresh" in stats["error"]
+
+        _run(dest, json_columns=as_array, full_refresh=True)
+        assert _target_types(dest)["tags"] == "VARCHAR[]"
+
+    def test_scd1_keeps_the_latest_array(self, dest):
+        settings = {"json_columns": ARRAY_COLUMNS, "strategy": "scd1"}
+        _insert(dest, [(1, {"tags": ["a"]}, "2026-01-01", 1)])
+        _run(dest, **settings)
+        _insert(dest, [(1, {"tags": ["a", "b"]}, "2026-01-02", 2)])
+        _run(dest, **settings)
+        (row,) = _rows(dest)
+        assert row["tags"] == ["a", "b"]
+
+
 @pytest.mark.integration
 class TestScd2:
     def test_incremental_versions_on_derived_change(self, dest, caplog):

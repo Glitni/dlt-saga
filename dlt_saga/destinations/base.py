@@ -1011,6 +1011,59 @@ class Destination(ABC):
             f"in a JSON path"
         )
 
+    def json_array_values(
+        self,
+        column_sql: str,
+        path: Tuple[str, ...],
+        element: str,
+        value_sql: str,
+    ) -> str:
+        """Return SQL for an array of ``value_sql`` over the elements of a JSON array.
+
+        The array is the value at ``path`` inside ``column_sql``. Its elements
+        are bound to ``element`` as in :meth:`json_array_first`; the result
+        holds ``value_sql`` of each in array order, leaving out those where it
+        is NULL. When the value at ``path`` is not an array, or the column
+        isn't valid JSON, the result is NULL or empty.
+
+        No portable form exists, so each destination that supports array
+        columns implements it.
+
+        Args:
+            column_sql: SQL expression holding the JSON.
+            path: Object keys from the root to the array; empty when the
+                value itself is the array.
+            element: Identifier to bind each element to.
+            value_sql: Expression on ``element`` to collect.
+        """
+        raise NotImplementedError(
+            f"{type(self).__name__} does not support reading a JSON array into "
+            f"an array column"
+        )
+
+    def array_type(self, element_type: str) -> str:
+        """Return the destination's type for an array of ``element_type``."""
+        return f"ARRAY<{element_type}>"
+
+    def empty_array(self, element_type: str) -> str:
+        """Return SQL for an empty array of ``element_type``, typed as such."""
+        raise NotImplementedError(
+            f"{type(self).__name__} does not implement empty_array"
+        )
+
+    def stored_null(self, type_name: str) -> str:
+        """Return SQL for what a column of ``type_name`` holds after NULL is written.
+
+        A typed NULL, except for a type the destination stores another value
+        for in its place. Reading a column the source no longer has as that
+        value keeps it equal to what earlier runs stored.
+        """
+        return f"CAST(NULL AS {type_name})"
+
+    def array_length(self, array_sql: str) -> str:
+        """Return SQL for the number of elements in ``array_sql``."""
+        return f"ARRAY_LENGTH({array_sql})"
+
     def json_extract_scalar(self, column_sql: str, path: Tuple[str, ...]) -> str:
         """Return SQL extracting the scalar at ``path`` inside a JSON value, as text.
 

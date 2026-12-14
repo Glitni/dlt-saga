@@ -218,6 +218,8 @@ def json_column_expression(
     A ``json`` entry is the value kept as a JSON document; any other entry
     is the value's text converted to the declared type.
     """
+    if spec.array:
+        return json_column_array(destination, spec, column_type, elements)
     if spec.is_document:
         column_sql, path = _json_column_source(destination, spec, elements)
         return _where_condition_holds(
@@ -234,6 +236,54 @@ def json_column_expression(
     return destination.safe_cast(
         json_column_text(destination, spec, column_type, elements), spec.data_type
     )
+
+
+# What each element of the array an ``array`` entry reads is bound to.
+ARRAY_ELEMENT = "_saga_item"
+
+
+def json_column_array(
+    destination: Any,
+    spec: JsonColumn,
+    column_type: str,
+    elements: Optional[SelectedElements] = None,
+    as_text: bool = False,
+) -> str:
+    """SQL for an ``array`` entry of ``json_columns``: its elements, never NULL.
+
+    Each element is read like the value of a single entry of the same
+    ``data_type``, and left out when that is NULL. A row with no array to
+    read holds an empty one: a destination may store a NULL array as empty,
+    and the stored value must hash like the one read. ``as_text`` keeps the
+    elements unconverted, for counting those that are present.
+    """
+    data_type = "text" if as_text else spec.data_type
+    if data_type == "json":
+        item = destination.json_extract_document(ARRAY_ELEMENT, (), column_type)
+    else:
+        item = destination.json_extract_text(ARRAY_ELEMENT, (), column_type)
+        if data_type != "text":
+            item = destination.safe_cast(item, data_type)
+    column_sql, path = _json_column_source(destination, spec, elements)
+    values = _where_condition_holds(
+        destination,
+        spec,
+        destination.json_path_expression(
+            column_sql,
+            path,
+            lambda value_sql, keys: destination.json_array_values(
+                value_sql, keys, ARRAY_ELEMENT, item
+            ),
+        ),
+    )
+    empty = destination.empty_array(destination.dlt_type_to_native(data_type))
+    return f"COALESCE({values}, {empty})"
+
+
+def json_column_native_type(destination: Any, spec: JsonColumn) -> str:
+    """The destination type of the column a ``json_columns`` entry produces."""
+    native_type = destination.dlt_type_to_native(spec.data_type)
+    return destination.array_type(native_type) if spec.array else native_type
 
 
 def build_source_relation(
@@ -408,7 +458,8 @@ class HistorizeSqlBuilder:
     def set_absent_source_columns(self, columns: Dict[str, str]) -> None:
         """Declare value columns the target holds that the source has dropped.
 
-        Each source read projects them as ``CAST(NULL AS <type>)`` under the
+        Each source read projects them as a typed NULL
+        (:meth:`Destination.stored_null`) under the
         column's name, so downstream SQL sees the source with the target's full
         column set: the hash sees the NULL, a key whose value was dropped gets a
         version carrying NULL, and no statement has to special-case drift.
@@ -452,7 +503,8 @@ class HistorizeSqlBuilder:
             null_type = self._absent_source_columns.get(col)
             reshaped = self._reshaped_source_columns.get(col)
             if null_type is not None:
-                parts.append(f"CAST(NULL AS {null_type}) AS {self._q(col)}")
+                absent = self.destination.stored_null(null_type)
+                parts.append(f"{absent} AS {self._q(col)}")
             elif reshaped is not None:
                 parts.append(f"{reshaped} AS {self._q(col)}")
             else:
@@ -796,7 +848,7 @@ snapshot_sequence AS (
             source_schema=self.source_schema,
             source_table=self.source_table,
             derived_columns=[
-                (spec.name, self.destination.dlt_type_to_native(spec.data_type))
+                (spec.name, json_column_native_type(self.destination, spec))
                 for spec in self.config.json_column_specs
             ],
             valid_from_column=self.valid_from,
@@ -878,7 +930,8 @@ snapshot_sequence AS (
         """``(json column name, condition)`` per converted ``json_columns`` entry.
 
         The condition holds on a row of the source relation where the path held
-        a value that didn't convert to the declared type. ``text`` and ``json``
+        a value that didn't convert to the declared type; for an ``array``
+        entry, where the column holds fewer elements than the array has. ``text`` and ``json``
         keep the value as it is, so they never fail and get no check; empty
         when nothing is converted, and unless ``detect_failed_casts`` is on,
         since evaluating them reads the JSON columns of every row checked.
@@ -889,17 +942,19 @@ snapshot_sequence AS (
         for spec in self.config.json_column_specs:
             if spec.data_type == "text" or spec.is_document:
                 continue
-            extracted = json_column_text(
-                self.destination,
-                spec,
-                _column_type(self.source_column_types, spec),
-            )
-            checks.append(
-                (
-                    spec.name,
-                    f"({extracted} IS NOT NULL AND {self._q(spec.name)} IS NULL)",
+            column_type = _column_type(self.source_column_types, spec)
+            if spec.array:
+                present = json_column_array(
+                    self.destination, spec, column_type, as_text=True
                 )
-            )
+                length = self.destination.array_length
+                condition = f"({length(present)} > {length(self._q(spec.name))})"
+            else:
+                extracted = json_column_text(self.destination, spec, column_type)
+                condition = (
+                    f"({extracted} IS NOT NULL AND {self._q(spec.name)} IS NULL)"
+                )
+            checks.append((spec.name, condition))
         return checks
 
     def build_failed_cast_probe_sql(

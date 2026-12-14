@@ -476,6 +476,8 @@ class DuckDBDestination(Destination):
 
     def normalize_type_name(self, type_name: str) -> str:
         canonical = super().normalize_type_name(type_name)
+        if canonical.endswith("[]"):
+            return self.normalize_type_name(canonical[:-2]) + "[]"
         return self.TYPE_NAME_ALIASES.get(canonical, canonical)
 
     def temporal_literal_keyword(self, column_type: str) -> Optional[str]:
@@ -540,6 +542,27 @@ class DuckDBDestination(Destination):
             f"CASE WHEN json_valid({column_sql}) THEN "
             f"([{value_sql} for {element} in {elements} if {predicate_sql}])[1] END"
         )
+
+    def json_array_values(
+        self,
+        column_sql: str,
+        path: Tuple[str, ...],
+        element: str,
+        value_sql: str,
+    ) -> str:
+        elements = f"json_extract({column_sql}, '{self._json_path_literal(path)}[*]')"
+        value = f"{element}_value"
+        return (
+            f"CASE WHEN json_valid({column_sql}) THEN "
+            f"[{value} for {value} in [{value_sql} for {element} in {elements}] "
+            f"if {value} IS NOT NULL] END"
+        )
+
+    def array_type(self, element_type: str) -> str:
+        return f"{element_type}[]"
+
+    def empty_array(self, element_type: str) -> str:
+        return f"CAST([] AS {self.array_type(element_type)})"
 
     def columns_query(self, database: str, schema: str, table: str) -> str:
         safe_schema = self.escape_string_literal(schema)

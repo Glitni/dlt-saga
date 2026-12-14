@@ -1180,6 +1180,27 @@ class DatabricksDestination(Destination):
             f"{element} -> {value_sql}), 0)"
         )
 
+    def json_array_values(
+        self,
+        column_sql: str,
+        path: Tuple[str, ...],
+        element: str,
+        value_sql: str,
+    ) -> str:
+        array_text = self.json_extract_scalar(column_sql, path)
+        elements = f"from_json(TRY_CAST({array_text} AS STRING), 'array<string>')"
+        value = f"{element}_value"
+        return (
+            f"filter(transform({elements}, {element} -> {value_sql}), "
+            f"{value} -> {value} IS NOT NULL)"
+        )
+
+    def empty_array(self, element_type: str) -> str:
+        return f"CAST(array() AS {self.array_type(element_type)})"
+
+    def array_length(self, array_sql: str) -> str:
+        return f"size({array_sql})"
+
     # dlt logical types → Databricks SQL types.
     DLT_TO_DATABRICKS_TYPE = {
         "text": "STRING",

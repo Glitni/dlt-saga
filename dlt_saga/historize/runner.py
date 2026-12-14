@@ -24,6 +24,7 @@ from dlt_saga.historize.sql import (
     HistorizeSqlBuilder,
     build_source_relation,
     failed_cast_alias,
+    json_column_native_type,
 )
 from dlt_saga.historize.state import (
     FingerprintChanges,
@@ -1059,10 +1060,11 @@ class HistorizeRunner:
         for name in failed:
             spec = specs[name]
             location = f"{spec.column}.{format_json_path(spec.path)}"
+            outcome = "left out of the array" if spec.array else "written as NULL"
             self.logger.warning(
                 f"{self.pipeline_name}: json_columns '{name}' has values at "
                 f"'{location}' that don't convert to {spec.data_type}; they are "
-                f"written as NULL. Check the source format, or declare another "
+                f"{outcome}. Check the source format, or declare another "
                 f"data_type (text keeps the raw value)."
             )
 
@@ -1747,7 +1749,7 @@ class HistorizeRunner:
         """
         for spec in self.config.json_column_specs:
             if spec.name.lower() == column.lower():
-                return self.destination.dlt_type_to_native(spec.data_type)
+                return json_column_native_type(self.destination, spec)
         return self._source_column_types.get(column.lower())
 
     def _warn_dropped_columns(self, dropped: List[str]) -> None:
