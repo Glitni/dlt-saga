@@ -1682,6 +1682,10 @@ class BigQueryDestination(BigQueryBaseDestination):
             ext_config.schema = schema_fields
         if source_format == "CSV" and format_options:
             ext_config.csv_options = self._build_csv_external_options(format_options)
+        if source_format == "PARQUET" and (format_options or {}).get("lists_as_arrays"):
+            parquet_options = bigquery.ParquetOptions()
+            parquet_options.enable_list_inference = True
+            ext_config.parquet_options = parquet_options
 
         table = bigquery.Table(table_ref)
         table.external_data_configuration = ext_config

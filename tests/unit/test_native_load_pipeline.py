@@ -244,6 +244,16 @@ class TestBuildFormatOptions:
         p = _make_pipeline(file_type="parquet")
         assert p._build_format_options() == {}
 
+    def test_parquet_lists_as_arrays(self):
+        p = _make_pipeline(file_type="parquet")
+        p.native_config.parquet_lists_as_arrays = True
+        assert p._build_format_options() == {"lists_as_arrays": True}
+
+    def test_parquet_lists_as_arrays_ignored_for_other_file_types(self):
+        p = _make_pipeline(file_type="jsonl")
+        p.native_config.parquet_lists_as_arrays = True
+        assert "lists_as_arrays" not in p._build_format_options()
+
     def test_csv_separator(self):
         p = _make_pipeline(file_type="csv")
         p.native_config.csv_separator = ";"

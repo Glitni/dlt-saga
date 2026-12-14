@@ -209,6 +209,16 @@ filters:
 
 When a file's rows are 100% filtered out, the file is still recorded as loaded in `_saga_native_load_log`, so it isn't re-scanned on the next incremental run. See [Row Filters in Configuration](Configuration#row-filters) for the full operator set and JSON-path semantics.
 
+### Parquet options
+
+Only used when `file_type: parquet`.
+
+| Field | Default | Description |
+|---|---|---|
+| `parquet_lists_as_arrays` | `false` | Read a Parquet list column as an array of its element type (`ARRAY<STRING>`). Unset, BigQuery reads it as a record wrapping the list, so the values sit at `col.list[].element`. BigQuery only: Databricks reads lists as arrays already. |
+
+Turning `parquet_lists_as_arrays` on changes the type of every list column. A table loaded without it has the wrapped type, so an `append` into it fails until the table is rebuilt with `--full-refresh`; a `replace` table takes the new type on its next run, which changes the schema its consumers read.
+
 ### CSV options
 
 Only used when `file_type: csv`.

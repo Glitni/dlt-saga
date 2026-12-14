@@ -266,6 +266,46 @@ class TestCreateExternalTableCsvOptions:
 
 
 @pytest.mark.unit
+class TestCreateExternalTableParquetOptions:
+    """``lists_as_arrays`` turns on list inference for a Parquet external table."""
+
+    def _external_config(self, source_format: str, format_options):
+        dest = _make_dest()
+        dest.config = MagicMock()
+        dest.config.project_id = "proj"
+        captured = []
+        client = MagicMock()
+        client.create_table.side_effect = lambda t: captured.append(t)
+        dest._client.return_value = client
+
+        BigQueryDestination.create_external_table(
+            dest,
+            dataset="ds",
+            name="ext",
+            source_uris=["gs://bucket/f"],
+            source_format=source_format,
+            autodetect=True,
+            format_options=format_options,
+        )
+        return captured[0].external_data_configuration
+
+    def test_list_inference_enabled(self):
+        config = self._external_config("PARQUET", {"lists_as_arrays": True})
+        assert config.parquet_options.enable_list_inference is True
+
+    @pytest.mark.parametrize("format_options", [None, {}, {"max_bad_records": 5}])
+    def test_unset_leaves_list_inference_off(self, format_options):
+        config = self._external_config("PARQUET", format_options)
+        assert "enableListInference" not in str(config.to_api_repr())
+
+    def test_ignored_for_other_formats(self):
+        config = self._external_config(
+            "NEWLINE_DELIMITED_JSON", {"lists_as_arrays": True}
+        )
+        assert config.parquet_options is None
+
+
+@pytest.mark.unit
 class TestCreateExternalTableExplicitSchema:
     """Explicit positional schema builds an all-STRING, autodetect-off ext table."""
 
