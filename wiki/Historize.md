@@ -195,7 +195,7 @@ historize:
 - Cost: every incremental run reads that stretch of the source again, also when nothing is new, so a run with nothing above the watermark still executes. With a 6-hour lookback on an hourly schedule each row is read about seven times.
 - The watermark only moves forward: a run that finds nothing above it records the same watermark.
 - First runs, `--full-refresh` and partial refreshes read their own scope and ignore the key. It is not part of the config fingerprint, so changing it needs no rebuild.
-- Works together with `detect_late_arrivals` and with `track_deletions: true`.
+- Works together with `track_deletions: true` and with late-arrival detection. With `detect_late_arrivals` unset, the late-arrival warning then only reports late rows older than the lookback, since the run merges the others.
 
 **Deletions** are opt-in with `track_deletions: true`, for sources that deliver full snapshots
 (`delivery: full`, the default — see [Delivery: full vs incremental](#delivery-full-vs-incremental)):

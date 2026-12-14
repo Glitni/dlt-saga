@@ -534,11 +534,11 @@ class HistorizeRunner:
             # Late-arrival detection runs even when nothing sits above the
             # watermark — a late file for an already-processed snapshot is
             # exactly the case where watermark-only discovery finds nothing.
+            lookback = self._watermark_lookback(state)
             discovery, baseline_snapshot = self._apply_late_arrivals(
-                state, discovery, baseline_snapshot
+                state, discovery, baseline_snapshot, lookback
             )
             new_snapshots = discovery.snapshots
-            lookback = self._watermark_lookback(state)
 
             if not new_snapshots and lookback is None:
                 timings["init"] = time.time() - t
@@ -725,13 +725,16 @@ class HistorizeRunner:
         state: "HistorizeStateManager.PipelineState",
         discovery: SnapshotDiscovery,
         baseline_snapshot: Optional[str],
+        lookback: Optional[Tuple[str, str]] = None,
     ) -> tuple:
         """Fold late-arrival detection into the incremental discovery result.
 
         Returns ``(discovery, baseline_snapshot)`` — either unchanged
         (no in-window late arrivals, or the retention guard refused), or the
         replay window from the earliest late snapshot with the baseline
-        re-anchored below it.
+        re-anchored below it. ``lookback`` is the run's watermark lookback
+        (see :meth:`_watermark_lookback`), which decides what the warning of
+        a run that doesn't replay has to report.
         """
         late = self._find_late_arrivals(state)
         if not late:
@@ -741,16 +744,7 @@ class HistorizeRunner:
         # warning is the forcing function — late data never disappears
         # silently — while the history-rewriting rewind stays opt-in.
         if self.config.detect_late_arrivals is not True:
-            total = late.snapshot_count + late.ignored_count
-            earliest = late.ignored_min or late.min_snapshot
-            self.logger.warning(
-                f"{self.pipeline_name}: {total} late-arriving snapshot(s) "
-                f"found at or below the watermark (earliest: {earliest}) — "
-                f"not historized. Set 'detect_late_arrivals: true' under "
-                f"historize: to replay them automatically, replay "
-                f"manually with --historize-from, or set it to false to "
-                f"silence this warning."
-            )
+            self._warn_late_arrivals_left_out(late, lookback)
             return discovery, baseline_snapshot
 
         if late.ignored_count:
@@ -815,6 +809,40 @@ class HistorizeRunner:
             f"{len(replay.snapshots)} snapshot(s) from that boundary"
         )
         return replay, self._resolve_pre_boundary_snapshot(late.min_snapshot)
+
+    def _warn_late_arrivals_left_out(
+        self, late: LateArrivals, lookback: Optional[Tuple[str, str]]
+    ) -> None:
+        """Warn about the late snapshots a run that doesn't replay leaves out.
+
+        Under a watermark lookback the run still merges the ones at or after
+        its start, so only older ones are left out; with none of those there
+        is nothing to warn about.
+        """
+        total = late.snapshot_count + late.ignored_count
+        earliest = late.ignored_min or late.min_snapshot
+        left_out = "not historized"
+        if lookback is not None and earliest is not None:
+            start = lookback[0]
+            if datetime.fromisoformat(earliest) >= datetime.fromisoformat(start):
+                self.logger.debug(
+                    f"{total} late-arriving snapshot(s) at or below the watermark "
+                    f"(earliest: {earliest}) are inside the watermark lookback "
+                    f"and merged by this run"
+                )
+                return
+            left_out = (
+                f"the ones before {start}, where watermark_lookback_hours "
+                f"starts reading, are not historized"
+            )
+        self.logger.warning(
+            f"{self.pipeline_name}: {total} late-arriving snapshot(s) "
+            f"found at or below the watermark (earliest: {earliest}) — "
+            f"{left_out}. Set 'detect_late_arrivals: true' under "
+            f"historize: to replay them automatically, replay "
+            f"manually with --historize-from, or set it to false to "
+            f"silence this warning."
+        )
 
     def _find_late_arrivals(
         self, state: "HistorizeStateManager.PipelineState"

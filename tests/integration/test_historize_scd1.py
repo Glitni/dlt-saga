@@ -6,6 +6,8 @@ re-delivered version (e.g. a corrected or anonymized replay) lands again with a
 newer ``ingested_at`` and the same ``event_time``.
 """
 
+import logging
+
 import pytest
 
 from dlt_saga.destinations.duckdb.config import DuckDBDestinationConfig
@@ -486,6 +488,48 @@ class TestScd1WatermarkLookback:
 
         assert stats["mode"] == "full_reprocess"
         assert _payloads(dest) == {1: "v1"}
+
+
+class TestScd1WatermarkLookbackWithDetection:
+    """Late-arrival detection in its default mode (warn, no replay) under a lookback."""
+
+    SETTINGS = {
+        "snapshot_column": "event_time",
+        "arrival_column": "ingested_at",
+        "watermark_lookback_hours": 6,
+    }
+
+    def _seed(self, dest):
+        """First run; the watermark ends at 2026-01-05 00:00."""
+        _insert(dest, [(1, "current", "2026-01-05", "2000-01-01 00:00", 1)])
+        _run(dest, full_refresh=True, **self.SETTINGS)
+
+    def test_no_warning_when_the_lookback_covers_every_late_row(self, dest, caplog):
+        self._seed(dest)
+        _insert(dest, [(2, "late", "2026-01-04 20:00", "2099-01-01 00:00", 2)])
+
+        with caplog.at_level(logging.WARNING):
+            _run(dest, **self.SETTINGS)
+
+        assert "late-arriving" not in caplog.text
+        assert _payloads(dest) == {1: "current", 2: "late"}
+
+    def test_warns_about_late_rows_older_than_the_lookback(self, dest, caplog):
+        self._seed(dest)
+        _insert(
+            dest,
+            [
+                (2, "late", "2026-01-04 20:00", "2099-01-01 00:00", 2),
+                (3, "too_old", "2026-01-01", "2099-01-01 00:00", 3),
+            ],
+        )
+
+        with caplog.at_level(logging.WARNING):
+            _run(dest, **self.SETTINGS)
+
+        assert "2 late-arriving snapshot(s) found" in caplog.text
+        assert "the ones before 2026-01-04 18:00:00" in caplog.text
+        assert _payloads(dest) == {1: "current", 2: "late"}
 
 
 class TestStrategySwitch:
