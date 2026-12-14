@@ -763,6 +763,34 @@ class BigQueryDestination(BigQueryBaseDestination):
             f"ORDER BY {position} LIMIT 1)"
         )
 
+    def json_array_values(
+        self,
+        column_sql: str,
+        path: Tuple[str, ...],
+        element: str,
+        value_sql: str,
+    ) -> str:
+        # An array can't hold NULL here, so those are left out before it is
+        # built; UNNEST reads anything but an array as no rows.
+        array = f"JSON_QUERY_ARRAY({column_sql}, '{self._json_path_literal(path)}')"
+        position = f"{element}_pos"
+        value = f"{element}_value"
+        return (
+            f"ARRAY(SELECT {value} FROM (SELECT {value_sql} AS {value}, {position} "
+            f"FROM UNNEST({array}) AS {element} WITH OFFSET AS {position}) "
+            f"WHERE {value} IS NOT NULL ORDER BY {position})"
+        )
+
+    def empty_array(self, element_type: str) -> str:
+        return f"{self.array_type(element_type)}[]"
+
+    def stored_null(self, type_name: str) -> str:
+        # A NULL array is stored as an empty one, and the two serialise
+        # differently in the change-detection hash.
+        if self.normalize_type_name(type_name).startswith("ARRAY<"):
+            return f"{type_name}[]"
+        return super().stored_null(type_name)
+
     def _is_json_typed(self, column_type: str) -> bool:
         return self.normalize_type_name(column_type) == "JSON"
 
@@ -1270,7 +1298,7 @@ class BigQueryDestination(BigQueryBaseDestination):
         from dlt_saga.historize.column_types import ARRAY, STRUCT, types_equal
 
         if source_type is None:
-            return f"CAST(NULL AS {self.spell_column_type(target_type)})"
+            return self.stored_null(self.spell_column_type(target_type))
         if types_equal(source_type, target_type, self.normalize_type_name):
             return expr
         if target_type.kind == STRUCT:

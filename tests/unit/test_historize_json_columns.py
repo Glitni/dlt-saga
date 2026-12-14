@@ -198,6 +198,62 @@ class TestDocumentColumns:
             )
 
 
+_ARRAY = {"tags": {"column": "payload", "path": "tags", "array": True}}
+
+
+@pytest.mark.unit
+class TestArrayColumns:
+    """An ``array: true`` entry is a value column only."""
+
+    def test_parsed(self):
+        (spec,) = _config(json_columns=_ARRAY).json_column_specs
+        assert spec.array and spec.is_value_only and not spec.is_document
+        assert spec.definition() == ["payload", ["tags"], "array<text>"]
+
+    def test_unset_keeps_the_definition_of_a_single_value(self):
+        columns = {"tags": {"column": "payload", "path": "tags", "array": False}}
+        (spec,) = _config(json_columns=columns).json_column_specs
+        assert spec.definition() == ["payload", ["tags"], "text"]
+
+    def test_must_be_a_boolean(self):
+        columns = {"tags": {"column": "payload", "path": "tags", "array": "yes"}}
+        with pytest.raises(ValueError, match="'array' must be true or false"):
+            _config(json_columns=columns)
+
+    @pytest.mark.parametrize(
+        "setting",
+        [
+            {"snapshot_column": "tags"},
+            {"arrival_column": "tags"},
+            {"strategy": "scd1", "order_by": ["tags"]},
+            {"partition_column": "tags"},
+            {"cluster_columns": ["tags"]},
+            {"filters": [{"column": "tags", "value": "x"}]},
+            {"filters": [{"column": "tags", "op": "is_not_null"}]},
+            {"filters": [{"column": "tags", "path": "a", "value": "x"}]},
+        ],
+    )
+    def test_cannot_be_compared_ordered_clustered_or_filtered(self, setting):
+        with pytest.raises(ValueError, match="can't be compared, ordered or clustered"):
+            _config(json_columns=_ARRAY, **setting)
+
+    def test_cannot_be_a_key(self):
+        config = _config(primary_key=["tags"], json_columns=_ARRAY)
+        with pytest.raises(ValueError, match="can't identify a key"):
+            config.validate()
+
+    @pytest.mark.parametrize(
+        "setting",
+        [
+            {"ignore_columns": ["tags"]},
+            {"track_columns": ["tags"]},
+            {"exclude_columns": ["payload"]},
+        ],
+    )
+    def test_value_column_uses_allowed(self, setting):
+        _config(json_columns=_ARRAY, **setting).validate()
+
+
 # ---------------------------------------------------------------------------
 # Fingerprint
 # ---------------------------------------------------------------------------
@@ -639,6 +695,79 @@ class TestDialects:
             "THEN json_extract(\"p\", '$.a') END"
         )
         assert dest.dlt_type_to_native("json") == "JSON"
+
+    def test_bigquery_array(self):
+        pytest.importorskip("google.cloud.bigquery")
+        from dlt_saga.destinations.bigquery.destination import BigQueryDestination
+
+        dest = BigQueryDestination.__new__(BigQueryDestination)
+        dest.config = MagicMock()
+        assert dest.json_array_values("`p`", ("a",), "el", "V(el)") == (
+            "ARRAY(SELECT el_value FROM (SELECT V(el) AS el_value, el_pos "
+            "FROM UNNEST(JSON_QUERY_ARRAY(`p`, '$.a')) AS el WITH OFFSET AS el_pos) "
+            "WHERE el_value IS NOT NULL ORDER BY el_pos)"
+        )
+        assert dest.array_type("STRING") == "ARRAY<STRING>"
+        assert dest.empty_array("STRING") == "ARRAY<STRING>[]"
+        assert dest.array_length("x") == "ARRAY_LENGTH(x)"
+        # A NULL array is stored as an empty one, which hashes differently.
+        assert dest.stored_null("ARRAY<STRING>") == "ARRAY<STRING>[]"
+        assert dest.stored_null("array<STRUCT<a INT64>>") == "array<STRUCT<a INT64>>[]"
+        assert dest.stored_null("STRING") == "CAST(NULL AS STRING)"
+
+    def test_databricks_array(self):
+        pytest.importorskip("databricks.sql")
+        from dlt_saga.destinations.databricks.destination import DatabricksDestination
+
+        dest = DatabricksDestination.__new__(DatabricksDestination)
+        dest.config = MagicMock()
+        assert dest.json_array_values("`p`", ("a",), "el", "V(el)") == (
+            "filter(transform(from_json(TRY_CAST(`p`:a AS STRING), 'array<string>'), "
+            "el -> V(el)), el_value -> el_value IS NOT NULL)"
+        )
+        assert dest.array_type("STRING") == "ARRAY<STRING>"
+        assert dest.empty_array("STRING") == "CAST(array() AS ARRAY<STRING>)"
+        assert dest.array_length("x") == "size(x)"
+
+    def test_duckdb_array(self):
+        from dlt_saga.destinations.duckdb.destination import DuckDBDestination
+
+        dest = DuckDBDestination.__new__(DuckDBDestination)
+        assert dest.json_array_values('"p"', ("a",), "el", "V(el)") == (
+            'CASE WHEN json_valid("p") THEN [el_value for el_value in '
+            "[V(el) for el in json_extract(\"p\", '$.a[*]')] "
+            "if el_value IS NOT NULL] END"
+        )
+        assert dest.array_type("VARCHAR") == "VARCHAR[]"
+        assert dest.empty_array("VARCHAR") == "CAST([] AS VARCHAR[])"
+        # The catalog spells an array's element type in its long form too.
+        assert dest.normalize_type_name("timestamp with time zone[]") == (
+            "TIMESTAMPTZ[]"
+        )
+
+    def test_array_entry_is_built_from_its_elements(self):
+        """Each element is read like a single value; no array is an empty one."""
+        from dlt_saga.historize.sql import json_column_expression
+
+        dest = _stub_destination()
+        dest.json_array_values.side_effect = lambda col, path, element, value: (
+            f"VALUES({col}, {'.'.join(path)}, {element}, {value})"
+        )
+        dest.array_type.side_effect = lambda t: f"ARRAY<{t}>"
+        dest.empty_array.side_effect = lambda t: f"EMPTY<{t}>"
+        columns = {
+            "scores": {
+                "column": "payload",
+                "path": "meta.scores",
+                "data_type": "bigint",
+                "array": True,
+            }
+        }
+        (spec,) = _config(json_columns=columns).json_column_specs
+        assert json_column_expression(dest, spec, "STRING") == (
+            "COALESCE(VALUES(`payload`, meta.scores, _saga_item, "
+            "SAFE(TEXT(_saga_item, , STRING) AS bigint)), EMPTY<BIGINT>)"
+        )
 
 
 # ---------------------------------------------------------------------------
