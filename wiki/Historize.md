@@ -764,6 +764,7 @@ Each load of the key pipeline is one **key sweep**. When historize runs, it appl
 - A stored key missing from a sweep gets a deletion marker dated at the sweep (`_dlt_valid_from` = the sweep's load time). Under `scd1` the key's row is flagged instead.
 - A deleted key that is back in a later sweep is reopened from that sweep, with the values it was last seen with. A deleted key the source re-sends is live again from that delivery, whether or not its values changed.
 - A run with a new sweep and no new source rows still applies the sweep. A run with no new sweep does nothing extra.
+- A sweep is applied once its load has completed. While the key pipeline is still loading, or after a load that failed partway, the rows already in its table are not read as a sweep: historize looks for the load record (`_saga_load_info`) the key pipeline writes when a run has loaded everything, and logs the sweeps it leaves out. A sweep whose load never completed is never applied; the next completed one is.
 
 **The key pipeline** is an ordinary pipeline config, with any adapter:
 
@@ -784,7 +785,7 @@ historize:
 
 A stored version is then judged by a sweep only when its own `modified_at` is at or above the oldest `modified_at` in that sweep, so the window is read from what the sweep fetched and is declared nowhere else. Use a column that never decreases for a record, such as a created or modified timestamp. A deletion among the very oldest records of a window can be missed by that sweep; the sweep of every key finds it. The same setting keeps a source with rolling content (say, the last three years) from having its aged-out records marked as deleted: scope the sweep on the column the source's retention follows.
 
-**Guarding against a bad sweep.** `min_rows` on the key pipeline abandons a load that comes back nearly empty. `max_deleted_fraction` on the entry (above 0, below 1; off by default) covers a sweep that is only partly complete: when a sweep would delete more than that share of the keys it judges, it is skipped and the run fails, naming the sweep. A key missing from several sweeps applied in one run counts once, at the first. If the deletions are real, raise the limit and apply the sweep with `--historize-from <its timestamp>`; a later sweep that still lacks the same keys deletes them as well.
+**Guarding against a bad sweep.** `min_rows` on the key pipeline abandons a load that comes back nearly empty. `max_deleted_fraction` on the entry (above 0, below 1; off by default) covers a sweep whose load completed but whose source returned only part of the keys: when a sweep would delete more than that share of the keys it judges, it is skipped and the run fails, naming the sweep. A key missing from several sweeps applied in one run counts once, at the first. If the deletions are real, raise the limit and apply the sweep with `--historize-from <its timestamp>`; a later sweep that still lacks the same keys deletes them as well.
 
 **Rules and limits:**
 

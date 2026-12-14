@@ -668,8 +668,9 @@ class HistorizeConfig:
                 "never decreases per record, such as a created or modified "
                 "timestamp), and 'max_deleted_fraction' (above 0, below 1; off "
                 "by default) to fail the run before writing when a sweep would "
-                "delete more than that share of the keys it judges. Requires "
-                "snapshot_column to be the load time (arrival_column)."
+                "delete more than that share of the keys it judges. A sweep is "
+                "applied once the key pipeline's load of it has completed. "
+                "Requires snapshot_column to be the load time (arrival_column)."
             )
         },
     )

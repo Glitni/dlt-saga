@@ -5,6 +5,8 @@ it), so a deleted record simply stops arriving. A second table holds key
 sweeps: every load of it lists the keys that exist in the source.
 """
 
+from datetime import datetime, timedelta, timezone
+
 import pytest
 
 from dlt_saga.destinations.duckdb.config import DuckDBDestinationConfig
@@ -65,13 +67,35 @@ def _load(dest, at, rows):
     dest.execute_sql(f'INSERT INTO "{SCHEMA}"."{SOURCE_TABLE}" VALUES {values}', SCHEMA)
 
 
-def _sweep(dest, at, keys, table=KEYS_TABLE):
-    """Load one key sweep stamped ``at``: ``id`` or ``(id, modified_at)`` entries."""
+def _sweep(dest, at, keys, table=KEYS_TABLE, recorded=True):
+    """Load one key sweep stamped ``at``: ``id`` or ``(id, modified_at)`` entries.
+
+    ``recorded=False`` leaves out the load record a completed load writes.
+    """
     entries = [key if isinstance(key, tuple) else (key, "2026-01-01") for key in keys]
     values = ", ".join(
         f"({i}, TIMESTAMP '{modified}', TIMESTAMP '{at}')" for i, modified in entries
     )
     dest.execute_sql(f'INSERT INTO "{SCHEMA}"."{table}" VALUES {values}', SCHEMA)
+    if recorded:
+        _record_load(dest, at, table)
+
+
+def _record_load(dest, at, table=KEYS_TABLE):
+    """Record a completed load of a key pipeline whose rows are stamped ``at``."""
+    stamp = datetime.fromisoformat(at).replace(tzinfo=timezone.utc)
+    dest.save_load_info(
+        SCHEMA,
+        [
+            {
+                "pipeline_name": table,
+                "table_name": table,
+                "row_count": 1,
+                "started_at": stamp - timedelta(seconds=5),
+                "finished_at": stamp + timedelta(seconds=5),
+            }
+        ],
+    )
 
 
 def _runner(
@@ -475,6 +499,15 @@ class TestKeyTableProblems:
         assert stats["status"] == "failed"
         assert "not enabled pipelines" in stats["error"]
 
+    def test_scope_column_the_source_lacks_is_named(self, dest):
+        keys = [{"pipeline": "orders_keys", "scope": {"column": "changed_at"}}]
+        _load(dest, D1, [(1, "new", D1)])
+
+        stats = _runner(dest, deletion_keys=keys).run()
+
+        assert stats["status"] == "failed"
+        assert "deletion_keys scope.column: 'changed_at'" in stats["error"]
+
 
 def _flags(dest):
     result = dest.connection.execute(
@@ -568,6 +601,48 @@ class TestSeveralSweepsInOneRun:
         assert _history(dest, 2) == [(D1, None, False, "new")]
 
 
+class TestSharedStamp:
+    def test_limit_of_one_entry_holds_for_a_stamp_two_entries_share(self, dest):
+        keys = [
+            {"pipeline": "orders_keys", "max_deleted_fraction": 0.4},
+            {"pipeline": "orders_keys_recent"},
+        ]
+        _load(dest, D1, [(i, "new", D1) for i in range(1, 5)])
+        _run(dest, deletion_keys=keys)
+        _load(dest, D2, [(9, "new", D2)])
+        _sweep(dest, S2, [1, 9])
+        _sweep(dest, S2, [1, 9], table=RECENT_KEYS_TABLE)
+
+        stats = _runner(dest, deletion_keys=keys).run()
+
+        assert stats["status"] == "failed"
+        assert "max_deleted_fraction" in stats["error"]
+        assert _history(dest, 2) == [(D1, None, False, "new")]
+
+
+class TestStateRead:
+    def test_failed_read_of_the_applied_sweeps_fails_the_run(self, dest, monkeypatch):
+        """Only a log table without the column is read without it."""
+        _load(dest, D1, [(1, "new", D1), (2, "new", D1)])
+        _run(dest)
+        runner = _runner(dest)
+        read = runner.state_manager._read_pipeline_state
+
+        def _fail_with_sweeps(pipeline_name, with_key_sweeps):
+            if with_key_sweeps:
+                raise RuntimeError("warehouse went away")
+            return read(pipeline_name, with_key_sweeps)
+
+        monkeypatch.setattr(
+            runner.state_manager, "_read_pipeline_state", _fail_with_sweeps
+        )
+
+        stats = runner.run()
+
+        assert stats["status"] == "failed"
+        assert "warehouse went away" in stats["error"]
+
+
 class TestDeliveriesCountAsPresence:
     def _absent_then_resent_unchanged(self, dest):
         _load(dest, D1, [(1, "new", D1), (2, "new", D1)])
@@ -612,6 +687,54 @@ class TestDeliveriesCountAsPresence:
         assert _flags(dest) == {1: False, 2: False}
 
 
+class TestIncompleteSweeps:
+    """A stamp in the key table counts as a sweep only once its load completed."""
+
+    def _two_loads(self, dest):
+        _load(dest, D1, [(1, "new", D1), (2, "new", D1)])
+        _run(dest)
+        _load(dest, D2, [(1, "paid", D2)])
+        _run(dest)
+
+    def test_sweep_without_a_recorded_load_is_not_applied(self, dest):
+        self._two_loads(dest)
+        _sweep(dest, S2, [1], recorded=False)
+
+        stats = _run(dest)
+
+        assert stats["deleted_rows"] == 0
+        assert _history(dest, 2) == [(D1, None, False, "new")]
+
+    def test_sweep_is_applied_once_its_load_is_recorded(self, dest):
+        self._two_loads(dest)
+        _sweep(dest, S2, [1], recorded=False)
+        _run(dest)
+        _record_load(dest, S2)
+
+        stats = _run(dest)
+
+        assert stats["deleted_rows"] == 1
+        assert _history(dest, 2)[-1] == (S2, None, True, "new")
+
+    def test_incomplete_sweep_between_completed_ones_is_left_out(self, dest):
+        self._two_loads(dest)
+        _sweep(dest, S2, [1, 2])
+        _sweep(dest, S3, [1], recorded=False)
+        _sweep(dest, S4, [1, 2])
+
+        stats = _run(dest)
+
+        assert stats["deleted_rows"] == 0
+        assert _history(dest, 2) == [(D1, None, False, "new")]
+
+    def test_load_record_of_another_pipeline_does_not_count(self, dest):
+        self._two_loads(dest)
+        _sweep(dest, S2, [1], recorded=False)
+        _record_load(dest, S2, table=RECENT_KEYS_TABLE)
+
+        assert _run(dest)["deleted_rows"] == 0
+
+
 class TestInterruptedRuns:
     def test_failed_sweep_step_after_a_rollback_is_redone(self, dest, monkeypatch):
         """The run's own step removed sweep rows; they must be back after a retry."""
@@ -636,6 +759,27 @@ class TestInterruptedRuns:
         _run(dest)
 
         assert _history(dest, 2) == deleted
+
+    def test_failed_sweep_step_after_a_partial_refresh_keeps_the_log(
+        self, dest, monkeypatch
+    ):
+        """The refresh clears log entries only together with the one replacing them."""
+        _load(dest, D1, [(1, "new", D1), (2, "new", D1)])
+        _run(dest)
+        _load(dest, D2, [(1, "paid", D2)])
+        _sweep(dest, S2, [1])
+        _run(dest)
+        logged = _completed_log_rows(dest)
+        failing = _runner(dest, historize_from=D1)
+
+        def _fail(*args, **kwargs):
+            raise RuntimeError("warehouse went away")
+
+        monkeypatch.setattr(failing, "_apply_key_sweeps", _fail)
+        assert failing.run()["status"] == "failed"
+
+        assert _completed_log_rows(dest) == logged
+        assert _run(dest)["mode"] == "incremental"
 
 
 class TestBookkeeping:

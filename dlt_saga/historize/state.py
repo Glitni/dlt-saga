@@ -218,14 +218,22 @@ class HistorizeStateManager:
 
         ``with_key_sweeps`` also reads which key sweeps that run had applied.
         A log table created before the column existed is read without it:
-        unknown only costs applying sweeps again, which changes nothing.
+        unknown only costs applying sweeps again, which changes nothing. Any
+        other failure of the read is raised.
         """
         try:
             return self._read_pipeline_state(pipeline_name, with_key_sweeps)
         except Exception:
-            if not with_key_sweeps:
+            if not with_key_sweeps or self._log_has_key_sweeps():
                 raise
             return self._read_pipeline_state(pipeline_name, False)
+
+    def _log_has_key_sweeps(self) -> bool:
+        """Whether the log table has the ``key_sweeps`` column; False when unreadable."""
+        try:
+            return "key_sweeps" in self._log_columns()
+        except Exception:
+            return False
 
     def _read_pipeline_state(
         self, pipeline_name: str, with_key_sweeps: bool
