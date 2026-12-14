@@ -1235,6 +1235,11 @@ class NativeLoadPipeline(BasePipeline):
         opts: dict = {}
         if self.native_config.file_type == "csv":
             opts.update(self._build_csv_format_options())
+        if (
+            self.native_config.file_type == "parquet"
+            and self.native_config.parquet_lists_as_arrays
+        ):
+            opts["lists_as_arrays"] = True
         if self.native_config.max_bad_records:
             opts["max_bad_records"] = self.native_config.max_bad_records
         if self.native_config.ignore_unknown_values:

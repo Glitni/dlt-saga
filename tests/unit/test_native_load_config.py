@@ -630,6 +630,17 @@ class TestCsvFieldWarnings:
         assert csv_field_warnings == []
         assert cfg.csv_separator == ";"
 
+    @pytest.mark.parametrize("file_type, warns", [("parquet", False), ("jsonl", True)])
+    def test_parquet_lists_as_arrays_warns_off_parquet(self, file_type, warns):
+        import warnings
+
+        with warnings.catch_warnings(record=True) as w:
+            warnings.simplefilter("always")
+            cfg = _make(file_type=file_type, parquet_lists_as_arrays=True)
+        assert cfg.parquet_lists_as_arrays is True
+        named = [x for x in w if "parquet_lists_as_arrays" in str(x.message)]
+        assert bool(named) is warns
+
     @pytest.mark.parametrize(
         "field_name",
         [

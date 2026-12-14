@@ -409,6 +409,23 @@ class NativeLoadConfig(BaseConfig):
     )
 
     # -------------------------------------------------------------------------
+    # Parquet options (ignored for non-Parquet file_type)
+    # -------------------------------------------------------------------------
+
+    parquet_lists_as_arrays: bool = field(
+        default=False,
+        metadata={
+            "description": (
+                "Read a Parquet list column as an array of its element type "
+                "(BigQuery only). Unset, BigQuery reads it as a record wrapping "
+                "the list (col.list[].element). Turning it on changes the "
+                "column's type, so a table loaded without it needs "
+                "--full-refresh. Databricks reads lists as arrays already."
+            )
+        },
+    )
+
+    # -------------------------------------------------------------------------
     # CSV options (ignored for non-CSV file_type)
     # -------------------------------------------------------------------------
 
@@ -492,6 +509,7 @@ class NativeLoadConfig(BaseConfig):
         self._apply_format_defaults()
         self._validate_file_pattern()
         self._validate_csv_fields()
+        self._validate_parquet_fields()
         self._validate_csv_schema()
         self._validate_table_format()
         self._validate_inert_date_settings()
@@ -678,6 +696,14 @@ class NativeLoadConfig(BaseConfig):
                         "it will be ignored.",
                         stacklevel=4,
                     )
+
+    def _validate_parquet_fields(self) -> None:
+        if self.parquet_lists_as_arrays and self.file_type != "parquet":
+            warnings.warn(
+                f"Config field 'parquet_lists_as_arrays' is set but "
+                f"file_type={self.file_type!r}; it will be ignored.",
+                stacklevel=4,
+            )
 
     def _validate_csv_schema(self) -> None:
         # Headerless CSV/TSV can't be read without a schema: autodetect mis-types
