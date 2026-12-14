@@ -52,6 +52,38 @@ class TestScd1RejectsScd2Options:
 
 
 @pytest.mark.unit
+class TestWatermarkLookback:
+    def test_unset_by_default(self):
+        assert _config(strategy="scd1").watermark_lookback_hours is None
+
+    def test_accepted_under_scd1(self):
+        config = _config(strategy="scd1", watermark_lookback_hours=6)
+        assert config.watermark_lookback_hours == 6
+
+    def test_accepted_with_deletions(self):
+        config = _config(
+            strategy="scd1", track_deletions=True, watermark_lookback_hours=6
+        )
+        assert config.track_deletions is True
+
+    @pytest.mark.parametrize("strategy", ["scd2", "insert_only"])
+    def test_rejected_under_other_strategies(self, strategy):
+        with pytest.raises(ValueError, match="only applies to strategy: scd1"):
+            _config(strategy=strategy, watermark_lookback_hours=6)
+
+    @pytest.mark.parametrize("value", [0, -1, 1.5, True, "6"])
+    def test_must_be_a_positive_integer(self, value):
+        with pytest.raises(ValueError, match="integer of at least 1"):
+            _config(strategy="scd1", watermark_lookback_hours=value)
+
+    def test_not_part_of_the_fingerprint(self):
+        plain = _config(strategy="scd1")
+        with_lookback = _config(strategy="scd1", watermark_lookback_hours=6)
+        fingerprint = HistorizeStateManager.compute_fingerprint
+        assert fingerprint(plain) == fingerprint(with_lookback)
+
+
+@pytest.mark.unit
 class TestOrderBy:
     def test_defaults_to_snapshot_column(self):
         config = _config(strategy="scd1", snapshot_column="ingested_at")

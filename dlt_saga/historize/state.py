@@ -6,6 +6,7 @@ detects primary key configuration changes, and determines what work needs to be 
 
 import logging
 from dataclasses import dataclass, field
+from datetime import datetime, timedelta
 from typing import Any, List, Optional, Sequence, Tuple
 
 from dlt_saga.utility.cli.logging import PrefixedLoggerAdapter
@@ -414,7 +415,6 @@ class HistorizeStateManager:
 
     def write_log_entry(self, entry: HistorizeLogEntry) -> None:
         """Write a single log entry to the historize log table."""
-        from datetime import datetime
 
         def _fmt(v: Any) -> str:
             if v is None:
@@ -853,15 +853,19 @@ class HistorizeStateManager:
         """
         if window_days is None or watermark is None:
             return None
-        from datetime import datetime, timedelta
-
-        try:
-            bound = datetime.fromisoformat(watermark) - timedelta(days=window_days)
-        except ValueError:
+        bound = self.watermark_minus(watermark, timedelta(days=window_days))
+        if bound is None:
             self.logger.warning(
                 f"Could not parse watermark '{watermark}' to apply "
                 f"late_arrival_window_days={window_days}; treating the window "
                 f"as unbounded for this run"
             )
+        return bound
+
+    @staticmethod
+    def watermark_minus(watermark: str, interval: timedelta) -> Optional[str]:
+        """The watermark moved back by ``interval``; None when it doesn't parse."""
+        try:
+            return (datetime.fromisoformat(watermark) - interval).isoformat(sep=" ")
+        except ValueError:
             return None
-        return bound.isoformat(sep=" ")

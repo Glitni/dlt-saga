@@ -4,7 +4,11 @@ import re
 
 import pytest
 
-from dlt_saga.utility.cli.reporting import _setup_remainder, summarize_load_info
+from dlt_saga.utility.cli.reporting import (
+    _setup_remainder,
+    summarize_historize_run,
+    summarize_load_info,
+)
 
 
 def _load_info(**overrides):
@@ -139,3 +143,61 @@ class TestSummarizeMultipleLoads:
         phases = _parse_phases(summarize_load_info(batches))
         assert phases["extract"] == pytest.approx(4.0)
         assert phases["load"] == pytest.approx(30.0)
+
+
+def _historize_stats(**overrides):
+    """Stats of a completed historize run, as the runner returns them."""
+    base = {
+        "mode": "incremental",
+        "snapshots_processed": 2,
+        "new_or_changed_rows": 5,
+        "deleted_rows": 0,
+        "duration": 8.4,
+        "timings": {"init": 2.5, "execute": 3.8},
+    }
+    base.update(overrides)
+    return base
+
+
+@pytest.mark.unit
+class TestSummarizeHistorizeRun:
+    def test_incremental_run(self):
+        assert summarize_historize_run("api__orders", _historize_stats()) == (
+            "api__orders: incremental (2 snapshot(s), 5 rows, "
+            "8.4s [init: 2.5s, execute: 3.8s])"
+        )
+
+    def test_full_reprocess_names_no_snapshot_count(self):
+        line = summarize_historize_run(
+            "api__orders",
+            _historize_stats(mode="full_reprocess", snapshots_processed="all"),
+        )
+        assert "(all snapshots, 5 rows, " in line
+
+    def test_zero_rows_shown_when_snapshots_were_processed(self):
+        line = summarize_historize_run(
+            "api__orders", _historize_stats(new_or_changed_rows=0)
+        )
+        assert "2 snapshot(s), 0 rows, " in line
+
+    def test_no_row_count_when_nothing_was_read(self):
+        line = summarize_historize_run(
+            "api__orders",
+            _historize_stats(snapshots_processed=0, new_or_changed_rows=0),
+        )
+        assert "(0 snapshot(s), 8.4s" in line
+
+    def test_lookback_run_without_new_snapshots_reports_its_rows(self):
+        line = summarize_historize_run(
+            "api__orders",
+            _historize_stats(
+                snapshots_processed=0,
+                new_or_changed_rows=1,
+                lookback_from="2026-01-01 00:00:00",
+            ),
+        )
+        assert "(0 snapshot(s), re-read from 2026-01-01 00:00:00, 1 rows, " in line
+
+    def test_deletions_listed(self):
+        line = summarize_historize_run("api__orders", _historize_stats(deleted_rows=3))
+        assert "5 rows, 3 deletions, " in line

@@ -36,7 +36,10 @@ from dlt_saga.utility.cli.pipeline_state import (
     selection_needs_state,
 )
 from dlt_saga.utility.cli.profiles import ProfileTarget, get_profiles_config
-from dlt_saga.utility.cli.reporting import summarize_load_info
+from dlt_saga.utility.cli.reporting import (
+    summarize_historize_run,
+    summarize_load_info,
+)
 from dlt_saga.utility.cli.selectors import PipelineSelector, format_selection
 from dlt_saga.utility.collisions import check_target_collisions
 from dlt_saga.utility.dataframe_libs import preload_dataframe_libs
@@ -1461,27 +1464,7 @@ class Session:
                 run_result = runner.run()
 
                 if run_result["status"] == "completed":
-                    mode = run_result["mode"]
-                    duration = run_result.get("duration", 0)
-                    timings = run_result.get("timings", {})
-                    timing_parts = ", ".join(
-                        f"{k}: {v:.1f}s" for k, v in timings.items()
-                    )
-                    detail = (
-                        "all snapshots"
-                        if mode == "full_reprocess"
-                        else f"{run_result['snapshots_processed']} snapshot(s)"
-                    )
-                    stats_parts = []
-                    # A run that processed snapshots reports its row count even when
-                    # it is 0 — "nothing changed" is a result, not an absent one.
-                    if run_result.get("snapshots_processed"):
-                        rows = run_result.get("new_or_changed_rows") or 0
-                        stats_parts.append(f"{rows} rows")
-                    if run_result.get("deleted_rows"):
-                        stats_parts.append(f"{run_result['deleted_rows']} deletions")
-                    stats_str = f", {', '.join(stats_parts)}" if stats_parts else ""
-                    msg = f"{config.pipeline_name}: {mode} ({detail}{stats_str}, {duration:.1f}s [{timing_parts}])"
+                    msg = summarize_historize_run(config.pipeline_name, run_result)
                     logger.info("%s%s", prefix, msg)
                     fire_pipeline_complete(config, "historize", run_result)
                     return PipelineResult(

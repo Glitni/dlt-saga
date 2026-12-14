@@ -877,6 +877,10 @@ snapshot_sequence AS (
         bound = self.destination.escape_string_literal(snapshot_upper_bound)
         return and_filter(self.filter_sql, f"{q_snapshot} <= TIMESTAMP '{bound}'")
 
+    def snapshot_scope(self, lower: str, upper: str) -> str:
+        """WHERE body selecting the source rows between two snapshot values, inclusive."""
+        return snapshot_range_filter(self.destination, self._snap_src, [lower, upper])
+
     def null_pk_probe_aliases(self) -> List[str]:
         """Column aliases returned by :meth:`build_null_pk_probe_sql`, in PK order.
 

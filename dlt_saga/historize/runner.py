@@ -7,7 +7,7 @@ raw snapshot data into SCD2 historized tables.
 import json
 import logging
 import time
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import TYPE_CHECKING, Any, Dict, List, Optional, Tuple
 
 from dlt_saga.historize.column_types import (
@@ -519,6 +519,7 @@ class HistorizeRunner:
         new_snapshots = None
         discovery = None
         baseline_snapshot = state.last_snapshot_value
+        lookback: Optional[Tuple[str, str]] = None
         if not self.full_refresh and not is_partial and state.has_successful_run:
             discovery = self.state_manager.discover_unprocessed_snapshots(
                 state=state,
@@ -533,12 +534,13 @@ class HistorizeRunner:
             # Late-arrival detection runs even when nothing sits above the
             # watermark — a late file for an already-processed snapshot is
             # exactly the case where watermark-only discovery finds nothing.
+            lookback = self._watermark_lookback(state)
             discovery, baseline_snapshot = self._apply_late_arrivals(
-                state, discovery, baseline_snapshot
+                state, discovery, baseline_snapshot, lookback
             )
             new_snapshots = discovery.snapshots
 
-            if not new_snapshots:
+            if not new_snapshots and lookback is None:
                 timings["init"] = time.time() - t
                 self.logger.info(
                     f"No new snapshots to historize for {self.pipeline_name}"
@@ -554,6 +556,10 @@ class HistorizeRunner:
         # Runs before mode selection, so a full refresh refuses *before*
         # clear_log_entries + CREATE OR REPLACE destroy the existing history.
         self._guard_null_primary_keys(discovery)
+        if lookback is not None and discovery is not None:
+            self._check_rows_below_watermark(
+                self.sql_builder.snapshot_scope(*lookback), discovery
+            )
         self._warn_failed_casts(discovery)
 
         value_columns = self._discover_value_columns()
@@ -580,7 +586,12 @@ class HistorizeRunner:
         t = time.time()
         if self.config.is_scd1:
             stats = self._run_scd1(
-                value_columns, started_at, needs_full, is_partial, new_snapshots
+                value_columns,
+                started_at,
+                needs_full,
+                is_partial,
+                new_snapshots,
+                lookback,
             )
         elif is_partial and not needs_full:
             stats = self._run_partial_refresh(value_columns, started_at)
@@ -646,6 +657,47 @@ class HistorizeRunner:
             f"'saga historize -s \"{self.pipeline_name}\" --full-refresh'."
         )
 
+    def _check_rows_below_watermark(
+        self, scope_sql: str, discovery: SnapshotDiscovery
+    ) -> None:
+        """Give rows a run reads at or below the watermark discovery's two checks.
+
+        Discovery checked the snapshots above the watermark. ``scope_sql``
+        selects the rows read below it: a NULL key there is refused, and
+        failed casts are added to ``discovery``.
+        """
+        offending = self._probe_null_primary_keys(scope_sql)
+        if offending:
+            self._guard_null_primary_keys(
+                SnapshotDiscovery(snapshots=[], null_pk_columns=offending)
+            )
+        discovery.failed_casts = sorted(
+            set(discovery.failed_casts) | set(self._probe_failed_casts(scope_sql))
+        )
+
+    def _watermark_lookback(
+        self, state: "HistorizeStateManager.PipelineState"
+    ) -> Optional[Tuple[str, str]]:
+        """The stretch at or below the watermark an incremental run re-reads.
+
+        ``(start, watermark)`` under ``watermark_lookback_hours``, ``None``
+        when the key is unset. A watermark that can't be parsed gives no
+        lookback, since the alternative is re-reading the whole source.
+        """
+        hours = self.config.watermark_lookback_hours
+        watermark = state.last_snapshot_value
+        if hours is None or watermark is None:
+            return None
+        start = self.state_manager.watermark_minus(watermark, timedelta(hours=hours))
+        if start is None:
+            self.logger.warning(
+                f"{self.pipeline_name}: could not parse watermark '{watermark}' "
+                f"to apply watermark_lookback_hours={hours}; reading only the "
+                f"rows above it in this run"
+            )
+            return None
+        return start, watermark
+
     def _probe_null_primary_keys(self, scope_sql: Optional[str] = None) -> List[str]:
         """Return the primary-key columns holding NULL anywhere in the source.
 
@@ -673,13 +725,16 @@ class HistorizeRunner:
         state: "HistorizeStateManager.PipelineState",
         discovery: SnapshotDiscovery,
         baseline_snapshot: Optional[str],
+        lookback: Optional[Tuple[str, str]] = None,
     ) -> tuple:
         """Fold late-arrival detection into the incremental discovery result.
 
         Returns ``(discovery, baseline_snapshot)`` — either unchanged
         (no in-window late arrivals, or the retention guard refused), or the
         replay window from the earliest late snapshot with the baseline
-        re-anchored below it.
+        re-anchored below it. ``lookback`` is the run's watermark lookback
+        (see :meth:`_watermark_lookback`), which decides what the warning of
+        a run that doesn't replay has to report.
         """
         late = self._find_late_arrivals(state)
         if not late:
@@ -689,16 +744,7 @@ class HistorizeRunner:
         # warning is the forcing function — late data never disappears
         # silently — while the history-rewriting rewind stays opt-in.
         if self.config.detect_late_arrivals is not True:
-            total = late.snapshot_count + late.ignored_count
-            earliest = late.ignored_min or late.min_snapshot
-            self.logger.warning(
-                f"{self.pipeline_name}: {total} late-arriving snapshot(s) "
-                f"found at or below the watermark (earliest: {earliest}) — "
-                f"not historized. Set 'detect_late_arrivals: true' under "
-                f"historize: to replay them automatically, replay "
-                f"manually with --historize-from, or set it to false to "
-                f"silence this warning."
-            )
+            self._warn_late_arrivals_left_out(late, lookback)
             return discovery, baseline_snapshot
 
         if late.ignored_count:
@@ -763,6 +809,40 @@ class HistorizeRunner:
             f"{len(replay.snapshots)} snapshot(s) from that boundary"
         )
         return replay, self._resolve_pre_boundary_snapshot(late.min_snapshot)
+
+    def _warn_late_arrivals_left_out(
+        self, late: LateArrivals, lookback: Optional[Tuple[str, str]]
+    ) -> None:
+        """Warn about the late snapshots a run that doesn't replay leaves out.
+
+        Under a watermark lookback the run still merges the ones at or after
+        its start, so only older ones are left out; with none of those there
+        is nothing to warn about.
+        """
+        total = late.snapshot_count + late.ignored_count
+        earliest = late.ignored_min or late.min_snapshot
+        left_out = "not historized"
+        if lookback is not None and earliest is not None:
+            start = lookback[0]
+            if datetime.fromisoformat(earliest) >= datetime.fromisoformat(start):
+                self.logger.debug(
+                    f"{total} late-arriving snapshot(s) at or below the watermark "
+                    f"(earliest: {earliest}) are inside the watermark lookback "
+                    f"and merged by this run"
+                )
+                return
+            left_out = (
+                f"the ones before {start}, where watermark_lookback_hours "
+                f"starts reading, are not historized"
+            )
+        self.logger.warning(
+            f"{self.pipeline_name}: {total} late-arriving snapshot(s) "
+            f"found at or below the watermark (earliest: {earliest}) — "
+            f"{left_out}. Set 'detect_late_arrivals: true' under "
+            f"historize: to replay them automatically, replay "
+            f"manually with --historize-from, or set it to false to "
+            f"silence this warning."
+        )
 
     def _find_late_arrivals(
         self, state: "HistorizeStateManager.PipelineState"
@@ -1969,6 +2049,7 @@ class HistorizeRunner:
         needs_full: bool,
         is_partial: bool,
         new_snapshots: Optional[List[str]],
+        lookback: Optional[Tuple[str, str]] = None,
     ) -> Dict[str, Any]:
         """Merge the latest version per key into the target (``strategy: scd1``).
 
@@ -1979,6 +2060,10 @@ class HistorizeRunner:
         also can't remove a version that has since left the source; that takes
         a full refresh. (A key leaving the *snapshots*, with ``track_deletions``,
         is a deletion and is applied in every mode.)
+
+        ``lookback`` (see :meth:`_watermark_lookback`) extends an incremental
+        run's read below the watermark, in the same statement: a row already
+        merged ranks level with or below the stored one and writes nothing.
         """
         if needs_full:
             return self._run_scd1_full(value_columns, started_at)
@@ -1986,22 +2071,33 @@ class HistorizeRunner:
             return self._run_scd1_partial(value_columns, started_at)
 
         snapshots = list(new_snapshots or [])
+        read_range = snapshots
+        reread = ""
+        if lookback is not None:
+            start, watermark = lookback
+            # A late-arrival replay may already start further back.
+            start = min([start, *snapshots[:1]], key=datetime.fromisoformat)
+            read_range = [start, snapshots[-1] if snapshots else watermark]
+            reread = f", re-reading from {start}"
         self.logger.info(
             f"Historizing {self.pipeline_name} → {self._target_display}: "
-            f"{len(snapshots)} new snapshot(s) (scd1)"
+            f"{len(snapshots)} new snapshot(s){reread} (scd1)"
         )
         changed, deleted = self._execute_scd1(
-            self.sql_builder.build_scd1_sql(value_columns, snapshots=snapshots)
+            self.sql_builder.build_scd1_sql(value_columns, snapshots=read_range)
         )
         self._log_completed_run(
-            snapshots[-1], changed, deleted, started_at, is_full_reprocess=False
+            read_range[-1], changed, deleted, started_at, is_full_reprocess=False
         )
-        return {
+        stats: Dict[str, Any] = {
             "mode": "incremental",
             "snapshots_processed": len(snapshots),
             "new_or_changed_rows": changed,
             "deleted_rows": deleted,
         }
+        if lookback is not None:
+            stats["lookback_from"] = read_range[0]
+        return stats
 
     def _run_scd1_full(
         self, value_columns: List[str], started_at: datetime
@@ -2128,17 +2224,7 @@ class HistorizeRunner:
 
         self._guard_null_primary_keys(discovery)
         if late_scope is not None:
-            # Discovery checked the snapshots above the watermark; the late
-            # rows sit below it, so they get the same two checks here.
-            offending = self._probe_null_primary_keys(late_scope)
-            if offending:
-                self._guard_null_primary_keys(
-                    SnapshotDiscovery(snapshots=[], null_pk_columns=offending)
-                )
-            late_failed = self._probe_failed_casts(late_scope)
-            discovery.failed_casts = sorted(
-                set(discovery.failed_casts) | set(late_failed)
-            )
+            self._check_rows_below_watermark(late_scope, discovery)
         self._warn_failed_casts(discovery)
 
         value_columns = self._discover_value_columns()
