@@ -364,13 +364,17 @@ class Destination(ABC):
         A terminal failure while the load is being set up aborts the pending
         package — see :mod:`dlt_saga.pipelines.load_abort`. A load refused by
         the table's schema contract is discarded — see
-        :mod:`dlt_saga.pipelines.schema_contract`.
+        :mod:`dlt_saga.pipelines.schema_contract`. A data type the destination
+        refuses in the load's file format is reported with the config key that
+        changes the format — see :mod:`dlt_saga.pipelines.loader_file_format`.
 
         Raises:
             MinRowsNotMetError: If *guard* is set and the load is too small.
             SchemaContractError: If the load violates the schema contract.
+            UnsupportedColumnTypeError: If the destination cannot load a
+                column's data type from the load's file format.
         """
-        from dlt_saga.pipelines import schema_contract
+        from dlt_saga.pipelines import loader_file_format, schema_contract
         from dlt_saga.pipelines.load_abort import abort_after_terminal_load_failure
 
         schema = schema_contract.prepare_run(pipeline, data)
@@ -382,6 +386,7 @@ class Destination(ABC):
         except Exception as exc:
             abort_after_terminal_load_failure(pipeline, exc)
             schema_contract.raise_on_violation(pipeline, exc)
+            loader_file_format.raise_on_unsupported_type(exc)
             raise
 
     def sync_table_options(self, dataset: str, table: str) -> None:

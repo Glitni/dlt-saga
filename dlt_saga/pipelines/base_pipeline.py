@@ -80,6 +80,7 @@ def build_target_config(config: Dict[str, Any]) -> TargetConfig:
             "failed_pending_packages", "discard_if_safe"
         ),
         schema_contract=config.get("schema_contract"),
+        loader_file_format=config.get("loader_file_format"),
         # Merge configuration
         merge_key=config.get("merge_key"),
         merge_strategy=config.get("merge_strategy"),

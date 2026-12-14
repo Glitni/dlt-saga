@@ -69,6 +69,7 @@ Other ways to avoid repeating yourself: [`dev:` override blocks](#dev-overrides)
 | `min_rows` | int | — | Minimum rows a load must carry. Checked before anything is written; a short load is abandoned with the target left intact and the run failed. Guards `replace` against emptying the table and scd2 against retiring keys that failed to arrive — see [Guarding against short loads](#guarding-against-short-loads-min_rows) |
 | `schema_contract` | string/map | — | What a load may change in the table's schema: `evolve` (default), `freeze`, `discard_row` or `discard_value`, for everything or per `tables` / `columns` / `data_type`. See [Freezing the schema](#freezing-the-schema-schema_contract) |
 | `failed_pending_packages` | string | `discard_if_safe` | What to do with a load package an earlier run left pending when loading it again fails: `discard_if_safe`, `fail` or `discard`. See [Load packages left pending](#load-packages-left-pending-failed_pending_packages) |
+| `loader_file_format` | string | — | File format dlt writes the load in: `parquet` or `jsonl`. Unset uses the destination's default. Needed for nested values on BigQuery. See [Load file format](#load-file-format-loader_file_format) |
 | `partition_column` | string | — | BigQuery partition column |
 | `cluster_columns` | list | — | BigQuery cluster columns (max 4) |
 | `partition_expiration_days` | int | inherited from profile | BigQuery only. Sets `time_partitioning.expiration_ms` on the created table. Honored on first `CREATE TABLE` for both dlt-managed pipelines and `native_load`, and reconciled on every subsequent run — changing or unsetting the value emits `ALTER TABLE ... SET OPTIONS(partition_expiration_days = ...)` against the existing table. Pipeline-level value overrides the profile default. Has no effect on Iceberg tables. |
@@ -416,6 +417,34 @@ columns:
 - `discard_row` and `discard_value` drop data without failing the run, and saga does not report what was dropped. `saga validate` warns about them.
 - With a contract on `tables` or `columns`, each run reads the pipeline's stored schema from the destination once more before loading.
 - [`native_load`](Native-Load) and historize-only pipelines do not load through dlt and ignore the key, so one inherited from `saga_project.yml` does not cover them. `saga validate` warns when such a pipeline's own config sets it. A historized table always follows the columns of its source.
+
+### Load file format (`loader_file_format`)
+
+dlt writes each load to files and has the destination load those. `loader_file_format` picks the format, per pipeline or inherited from `saga_project.yml`. Unset, the destination's default is used, which is parquet on BigQuery and Databricks.
+
+```yaml
+loader_file_format: jsonl          # parquet | jsonl
+```
+
+You need it when a destination cannot load one of the table's data types from the default format. The case that comes up is **nested values on BigQuery**: an array or struct column from a `database` source, or a nested object or list in an API response or a JSON file. BigQuery does not load those from parquet, so the run fails before anything is written and the error names the column and this key:
+
+```
+bigquery cannot load column 'tags' of orders from parquet files: its data type is json (nested values: arrays or objects). Nothing was loaded. Set `loader_file_format: jsonl` on the pipeline to load it from jsonl files.
+```
+
+With `jsonl` the nested values land in `JSON` columns. Add the key and run again: the failed run left nothing behind.
+
+- A table with only flat columns never needs the key. Leave it unset there: jsonl files are larger and slower to load than parquet. The difference is largest for sources read as Arrow tables (`database`, Parquet files), whose rows are converted one by one.
+- A `database` source can keep parquet by turning the nested columns into JSON text in the query. They then land as text columns holding JSON (the example is for a BigQuery source):
+
+  ```yaml
+  query: |
+    SELECT id, TO_JSON_STRING(tags) AS tags, TO_JSON_STRING(detail) AS detail
+    FROM my_dataset.orders
+  ```
+
+- The format is a property of each load, not of the table, so it can be set on a table that already has data.
+- [`native_load`](Native-Load) and historize-only pipelines do not load through dlt and ignore the key.
 
 ### Databricks insert API
 
