@@ -261,6 +261,30 @@ class HistorizeConfig:
         },
     )
 
+    watermark_lookback_hours: Optional[int] = field(
+        default=None,
+        metadata={
+            "description": (
+                "strategy: scd1 only. How far behind the watermark (the highest "
+                "snapshot_column value already processed) an incremental run "
+                "starts reading. Unset (default): only rows above the "
+                "watermark are read, so a row that becomes visible in the "
+                "source with a snapshot_column value at or below it is never "
+                "merged. Set to N: every incremental run also re-reads the "
+                "rows from N hours before the watermark, and such a row is "
+                "merged if it outranks the stored version of its key. Rows "
+                "already merged write nothing. For a source whose rows can "
+                "appear out of snapshot_column order and that has no "
+                "arrival_column for late-arrival detection, such as a table "
+                "fed by a stream. Every incremental run then reads that "
+                "stretch of the source again, also when nothing is new. Size "
+                "it from how far behind the newest row a late one can appear. "
+                "Changing it needs no rebuild."
+            ),
+            "minimum": 1,
+        },
+    )
+
     dedup_window_days: Optional[int] = field(
         default=None,
         metadata={
@@ -892,6 +916,7 @@ class HistorizeConfig:
         Refused rather than ignored, so a config never reads as doing something
         it doesn't.
         """
+        self._validate_watermark_lookback()
         if self.is_insert_only:
             self._validate_insert_only_options()
             return
@@ -959,6 +984,26 @@ class HistorizeConfig:
                 raise ValueError(
                     f"historize.{key} is not supported with strategy: scd1 — {reason}"
                 )
+
+    def _validate_watermark_lookback(self) -> None:
+        """Reject ``watermark_lookback_hours`` outside scd1, or below one hour.
+
+        Re-reading rows is only free of side effects where a run ranks them
+        against the stored row; scd2 would have to rewind and replay.
+        """
+        hours = self.watermark_lookback_hours
+        if hours is None:
+            return
+        if not self.is_scd1:
+            raise ValueError(
+                "historize.watermark_lookback_hours only applies to strategy: "
+                "scd1. Remove it, or set strategy: scd1."
+            )
+        if isinstance(hours, bool) or not isinstance(hours, int) or hours < 1:
+            raise ValueError(
+                f"historize.watermark_lookback_hours must be an integer of at "
+                f"least 1, got {hours!r}"
+            )
 
     def _reject_insert_only_options(self) -> None:
         """Reject the keys that only tune an insert_only run."""

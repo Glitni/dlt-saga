@@ -126,3 +126,34 @@ def summarize_load_info(load_info_list: List[Dict[str, Any]]) -> str:
         f"  - {table}: {rows:,} rows" for table, rows in tables.items()
     )
     return "\n".join(summary_lines)
+
+
+def summarize_historize_run(pipeline_name: str, stats: Dict[str, Any]) -> str:
+    """Create a one-line summary of a completed historize run.
+
+    Args:
+        pipeline_name: The pipeline the run belongs to
+        stats: The stats ``HistorizeRunner.run`` returned for a completed run
+
+    Returns:
+        Formatted string summary of the run
+    """
+    mode = stats["mode"]
+    detail = (
+        "all snapshots"
+        if mode == "full_reprocess"
+        else f"{stats['snapshots_processed']} snapshot(s)"
+    )
+    lookback_from = stats.get("lookback_from")
+    if lookback_from:
+        detail += f", re-read from {lookback_from}"
+    parts = [detail]
+    # A run that read source rows reports its row count even when it is 0:
+    # "nothing changed" is a result, not an absent one.
+    if stats.get("snapshots_processed") or lookback_from:
+        parts.append(f"{stats.get('new_or_changed_rows') or 0} rows")
+    if stats.get("deleted_rows"):
+        parts.append(f"{stats['deleted_rows']} deletions")
+    timings = ", ".join(f"{k}: {v:.1f}s" for k, v in stats.get("timings", {}).items())
+    parts.append(f"{stats.get('duration', 0):.1f}s [{timings}]")
+    return f"{pipeline_name}: {mode} ({', '.join(parts)})"

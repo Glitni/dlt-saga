@@ -367,6 +367,127 @@ class TestScd1LateArrivals:
         assert _payloads(dest) == {1: "current", 2: "current", 3: "late_new_key"}
 
 
+class TestScd1WatermarkLookback:
+    """Rows that become visible at or below the watermark, with no arrival column."""
+
+    @staticmethod
+    def _seed(dest):
+        """First run over two keys; the watermark ends at 2026-01-01 06:00."""
+        _insert(
+            dest,
+            [
+                (1, "v1", "2026-01-01", "2026-01-01 00:00", 1),
+                (2, "other", "2026-01-01", "2026-01-01 06:00", 2),
+            ],
+        )
+        _run(dest, full_refresh=True)
+
+    def test_row_below_the_watermark_is_missed_without_the_key(self, dest):
+        self._seed(dest)
+        _insert(dest, [(1, "v2", "2026-01-01", "2026-01-01 03:00", 3)])
+
+        stats = _run(dest)
+
+        assert stats["new_or_changed_rows"] == 0
+        assert _payloads(dest) == {1: "v1", 2: "other"}
+
+    def test_row_inside_the_lookback_is_merged(self, dest):
+        self._seed(dest)
+        _insert(
+            dest,
+            [
+                (1, "v2", "2026-01-01", "2026-01-01 03:00", 3),
+                (3, "late_key", "2026-01-01", "2026-01-01 04:00", 4),
+            ],
+        )
+
+        stats = _run(dest, watermark_lookback_hours=6)
+
+        assert stats["mode"] == "incremental"
+        assert stats["new_or_changed_rows"] == 2
+        assert stats["lookback_from"] == "2026-01-01 00:00:00"
+        assert _payloads(dest) == {1: "v2", 2: "other", 3: "late_key"}
+
+    def test_rerun_writes_nothing(self, dest):
+        self._seed(dest)
+        _insert(dest, [(1, "v2", "2026-01-01", "2026-01-01 03:00", 3)])
+        _run(dest, watermark_lookback_hours=6)
+        before = _target(dest)
+
+        stats = _run(dest, watermark_lookback_hours=6)
+
+        assert stats["new_or_changed_rows"] == 0
+        assert _target(dest) == before
+
+    def test_row_older_than_the_lookback_is_not_read(self, dest):
+        self._seed(dest)
+        _insert(dest, [(3, "too_old", "2026-01-01", "2026-01-01 02:00", 3)])
+
+        _run(dest, watermark_lookback_hours=3)
+
+        assert _payloads(dest) == {1: "v1", 2: "other"}
+
+    def test_lower_ranked_late_row_loses(self, dest):
+        self._seed(dest)
+        _insert(dest, [(2, "stale", "2026-01-01", "2026-01-01 05:00", 3)])
+
+        stats = _run(dest, watermark_lookback_hours=6)
+
+        assert stats["new_or_changed_rows"] == 0
+        assert _payloads(dest) == {1: "v1", 2: "other"}
+
+    def test_merged_together_with_new_rows_and_the_watermark_advances(self, dest):
+        self._seed(dest)
+        _insert(
+            dest,
+            [
+                (1, "v2", "2026-01-01", "2026-01-01 03:00", 3),
+                (2, "newer", "2026-01-01", "2026-01-01 09:00", 4),
+            ],
+        )
+
+        stats = _run(dest, watermark_lookback_hours=6)
+
+        assert stats["snapshots_processed"] == 1
+        assert _payloads(dest) == {1: "v2", 2: "newer"}
+        # A row below the new lookback start stays unread.
+        _insert(dest, [(3, "too_old", "2026-01-01", "2026-01-01 02:00", 5)])
+        _run(dest, watermark_lookback_hours=6)
+        assert 3 not in _payloads(dest)
+
+    def test_run_with_nothing_new_keeps_the_watermark(self, dest):
+        self._seed(dest)
+        _run(dest, watermark_lookback_hours=3)
+
+        # Below the watermark, so only a run without the key would miss it.
+        _insert(dest, [(1, "v2", "2026-01-01", "2026-01-01 05:00", 3)])
+        stats = _run(dest)
+
+        assert stats["snapshots_processed"] == 0
+        assert _payloads(dest) == {1: "v1", 2: "other"}
+
+    def test_null_key_inside_the_lookback_is_refused(self, dest):
+        self._seed(dest)
+        dest.execute_sql(
+            f'INSERT INTO "{SCHEMA}"."{SOURCE_TABLE}" VALUES '
+            "(NULL, 'x', TIMESTAMP '2026-01-01', TIMESTAMP '2026-01-01 03:00', 3)",
+            SCHEMA,
+        )
+
+        stats = _runner(dest, watermark_lookback_hours=6).run()
+
+        assert stats["status"] == "failed"
+        assert "contain NULL" in stats["error"]
+
+    def test_first_run_ignores_the_key(self, dest):
+        _insert(dest, [(1, "v1", "2026-01-01", "2026-01-01 00:00", 1)])
+
+        stats = _run(dest, watermark_lookback_hours=6)
+
+        assert stats["mode"] == "full_reprocess"
+        assert _payloads(dest) == {1: "v1"}
+
+
 class TestStrategySwitch:
     def test_switching_strategy_requires_full_refresh(self, dest):
         _insert(dest, [(1, "v1", "2026-01-01", "2026-01-01 00:00", 1)])

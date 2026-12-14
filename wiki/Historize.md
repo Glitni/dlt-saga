@@ -180,6 +180,23 @@ move their `_dlt_valid_from`.
 - **Late arrivals:** `detect_late_arrivals: true` re-merges from the earliest late snapshot. Nothing
   is rewound, so the retention guard doesn't apply.
 
+**Rows that appear at or below the watermark.** An incremental run reads the rows above the watermark, the highest `snapshot_column` value already processed. A source whose rows don't become visible in `snapshot_column` order, such as a table fed by a stream that stamps a row before it is written, can get a row at or below the watermark after a run has passed it. That row is never read, and its key stays one version behind until its next row arrives. Late-arrival detection finds such rows only when the source has an `arrival_column`. Without one, set `watermark_lookback_hours`:
+
+```yaml
+historize:
+  strategy: scd1
+  snapshot_column: ingested_at
+  order_by: [ingested_at, landing_offset]
+  watermark_lookback_hours: 6
+```
+
+- Every incremental run then also re-reads the rows from that many hours before the watermark, in the same statement as the new rows. A row that wasn't there before is ranked against the stored version of its key like any other. Rows already merged write nothing.
+- The lookback is measured in `snapshot_column` time from the watermark, not from the time of the run: a row is picked up if, at some run after it became visible, its `snapshot_column` value is within the lookback of the watermark. Size it from how far behind the newest row a late one can appear.
+- Cost: every incremental run reads that stretch of the source again, also when nothing is new, so a run with nothing above the watermark still executes. With a 6-hour lookback on an hourly schedule each row is read about seven times.
+- The watermark only moves forward: a run that finds nothing above it records the same watermark.
+- First runs, `--full-refresh` and partial refreshes read their own scope and ignore the key. It is not part of the config fingerprint, so changing it needs no rebuild.
+- Works together with `detect_late_arrivals` and with `track_deletions: true`.
+
 **Deletions** are opt-in with `track_deletions: true`, for sources that deliver full snapshots
 (`delivery: full`, the default — see [Delivery: full vs incremental](#delivery-full-vs-incremental)):
 
@@ -207,7 +224,7 @@ historize:
 
 **Not supported with `scd1`:** `track_columns`, `ignore_columns`, a renamed `valid_to_column`; a
 `merge_key` or renamed `is_deleted_column` without `track_deletions: true` — these are rejected
-rather than ignored. `order_by` is rejected under `scd2`.
+rather than ignored. `order_by` is rejected under `scd2`, and `watermark_lookback_hours` under `scd2` and `insert_only`.
 
 **Switching strategy** changes the config fingerprint, so the next run asks for `--full-refresh`.
 Going from `scd1` to `scd2` can't recover the versions `scd1` already overwrote. The rebuilt history
@@ -289,6 +306,7 @@ historize:
 | `dedup_window_column` | `historize:` | `partition_column` | `insert_only` only: the date or timestamp column a dedup window bounds on. Must be carried into the historized table |
 | `batch_max_rows` | `historize:` | unset | `insert_only` only: most source rows processed per statement; a larger run is split into recorded batches. Unset processes a run in one statement |
 | `order_by` | `historize:` | `[snapshot_column]` | `scd1` only: columns ranking a key's versions, highest wins. With `track_deletions: true` it must start with `snapshot_column` |
+| `watermark_lookback_hours` | `historize:` | unset | `scd1` only: every incremental run also re-reads the rows from this many hours before the watermark, so a row that appears at or below it is still merged. See [SCD1: latest version per key](#scd1-latest-version-per-key) |
 | `snapshot_column` | `historize:` | `_dlt_ingested_at` | Column identifying each delivery (a complete snapshot under `delivery: full`); its value becomes `_dlt_valid_from` |
 | `track_columns` | `historize:` | — | Opt-in allowlist: only these columns drive change detection (all columns still appear in output) |
 | `ignore_columns` | `historize:` | `[]` | Columns excluded from change detection (still appear in output) |
@@ -871,7 +889,7 @@ Notes:
 - Detection only makes sense with a custom `snapshot_column`: with the default (`_dlt_ingested_at`), snapshots are stamped at load time and can't arrive late, so detection is skipped and the default configuration pays no extra query.
 - The replay rebuilds the rewind window from the raw table, so raw must still contain every historized snapshot in that window. A **retention guard** verifies this before rewinding: if raw has lost part of the window (e.g. `partition_expiration_days` on the raw table), the run warns and skips the replay instead of truncating history — handle it manually with `--historize-from` at a boundary raw still covers, or accept the gap.
 - Detection runs for `append+historize` and `historize` (external delivery) sources; `replace`/`merge` sources overwrite prior snapshot rows, so it's skipped there.
-- External deliveries without a `_dlt_ingested_at` column can point `arrival_column` at their own load-time column (and should usually add it to `ignore_columns` so a redelivery of unchanged data doesn't register as a change). Without an arrival column, detection is skipped — with `detect_late_arrivals: true` the skip is warned about, so an opted-in pipeline can't quietly do nothing. A [pseudo-column](#pseudo-columns-ingestion-time-partitioned-sources) is accepted here.
+- External deliveries without a `_dlt_ingested_at` column can point `arrival_column` at their own load-time column (and should usually add it to `ignore_columns` so a redelivery of unchanged data doesn't register as a change). Without an arrival column, detection is skipped — with `detect_late_arrivals: true` the skip is warned about, so an opted-in pipeline can't quietly do nothing. Under `strategy: scd1`, `watermark_lookback_hours` covers a source without one (see [SCD1: latest version per key](#scd1-latest-version-per-key)). A [pseudo-column](#pseudo-columns-ingestion-time-partitioned-sources) is accepted here.
 - A replay's cost is proportional to how far back the late snapshot sits. `late_arrival_window_days` bounds it: late snapshots further behind the watermark are ignored with a warning instead of replayed, so a stray very old file can't trigger a huge rewind. Per detection run the overhead is one arrival-time query (cheap on raw tables clustered by `_dlt_ingested_at`).
 
 **Full refresh** (`--full-refresh`): rebuilds the SCD2 table from all raw snapshots. Required after config changes:

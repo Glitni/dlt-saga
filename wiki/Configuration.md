@@ -660,6 +660,7 @@ historize:
 | `dedup_window_column` | string | `partition_column` | `insert_only` only: the date or timestamp column a dedup window bounds on. Must be carried into the historized table |
 | `batch_max_rows` | int | unset | `insert_only` only: most source rows processed per statement; a larger run is split into recorded batches. Unset processes a run in one statement |
 | `order_by` | list | `[snapshot_column]` | `scd1` only: columns ranking a key's versions, highest wins. With `track_deletions: true` it must start with `snapshot_column` |
+| `watermark_lookback_hours` | int | unset | `scd1` only: every incremental run also re-reads the rows from this many hours before the watermark, so a row that appears at or below it is still merged (see [Historize](Historize#scd1-latest-version-per-key)) |
 | `snapshot_column` | string | `_dlt_ingested_at` | Column identifying each delivery (a complete snapshot under `delivery: full`); its value becomes `_dlt_valid_from` |
 | `primary_key` | list | inherited | Inherits from top-level `primary_key` |
 | `nullable_key_columns` | list | inherited | Inherits from top-level `nullable_key_columns`; `primary_key` columns compared null-safe and exempt from the NULL-key guard |
