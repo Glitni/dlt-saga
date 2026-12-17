@@ -211,6 +211,19 @@ per-account limit) don't coordinate, so give each a share of it. Retries on
 `429` still apply, for limits that are shared with other clients or not known in
 advance.
 
+How long a retry waits after a `429` is decided in this order, each wait capped
+at 300 seconds:
+
+1. The `Retry-After` header, when the response has one.
+2. Otherwise the reset time in `RateLimit-Reset`, `X-RateLimit-Reset` or
+   `X-Rate-Limit-Reset`, given as the seconds left or as a Unix timestamp. A
+   reset is skipped when the matching `-Remaining` header shows requests left:
+   the `429` then comes from another limit than the one the headers describe.
+3. Otherwise the exponential backoff set by `retry_backoff_base`.
+
+A limit that reopens later than the retries can wait for (`max_retries` waits of
+up to 300 seconds) still fails the run, after those waits.
+
 `page_delay` only spaces the pages of one paginated request; prefer
 `rate_limit` when the API states its limit.
 

@@ -309,7 +309,8 @@ token-fetching code overrides `_refresh_auth()` to discard its token and return
 
 Both methods retry HTTP 429 and 5xx, timeouts, connection errors and incomplete
 responses up to `max_retries` times, for every HTTP method, honouring a server's
-`Retry-After`. A POST that creates something on the server is repeated when a
+`Retry-After` (or, on a 429 without one, the reset time in a rate limit
+header). A POST that creates something on the server is repeated when a
 transient failure hides whether it succeeded, so make such calls safe to repeat.
 
 **Branching on request failures.** When a request fails after all retries,

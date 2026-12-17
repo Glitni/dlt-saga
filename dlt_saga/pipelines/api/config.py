@@ -309,8 +309,10 @@ class ApiConfig(BaseConfig):
         default=2,
         metadata={
             "description": "Exponential backoff between retries: waits are "
-            "base/2 * 2^n seconds (1s, 2s, 4s at the default of 2). A Retry-After "
-            "header from the server takes precedence (capped at 300s)."
+            "base/2 * 2^n seconds (1s, 2s, 4s at the default of 2). A wait the "
+            "server asks for takes precedence (capped at 300s): a Retry-After "
+            "header, or on a 429 without one the reset time of the exhausted "
+            "limit in RateLimit-Reset, X-RateLimit-Reset or X-Rate-Limit-Reset."
         },
     )
     page_delay: float = field(

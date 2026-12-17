@@ -234,8 +234,8 @@ override nothing and configure auth + pagination + `response_path` in YAML.
 
 Multi-step APIs (create → poll → download reports, POST-body paging, CSV
 responses): call `self._send_request(method, url, **requests_kwargs)` from `fetch_data`. It returns
-the `requests.Response` with saga's retries (429/5xx/timeouts, any method, `Retry-After`) and
-`ApiRequestError` on failure. Auth is not added implicitly — pass
+the `requests.Response` with saga's retries (429/5xx/timeouts, any method, `Retry-After` or a
+rate limit reset header) and `ApiRequestError` on failure. Auth is not added implicitly — pass
 `headers=self._get_auth_headers()` where needed. Decode CSV via `response.content.decode("utf-8")`.
 **Don't build your own `requests.Session` / urllib3 `Retry`.** A documented request rate goes in
 config (`rate_limit: {requests: 10, per_seconds: 10}`), which paces every request through

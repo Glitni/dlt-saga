@@ -41,7 +41,7 @@ _RETRY_STATUSES = frozenset({429, *range(500, 600)})
 # Timeout covers connect and read timeouts; ConnectionError covers DNS failures
 # and reset/refused connections; ChunkedEncodingError a body cut off mid-transfer.
 _RETRY_EXCEPTIONS = (requests.Timeout, requests.ConnectionError, ChunkedEncodingError)
-# Upper bound on one wait, including a server's Retry-After.
+# Upper bound on one wait, including one the server asks for.
 _MAX_RETRY_DELAY_SECONDS = 300
 # Connection pool size of the rate-limited adapter, matching dlt's Client default.
 _MAX_CONNECTIONS = 50
@@ -454,7 +454,8 @@ class BaseApiPipeline(BasePipeline):
 
         429, 5xx, timeouts, connection errors and incomplete responses are
         retried up to ``max_retries`` times, for every HTTP method, honouring a
-        ``Retry-After`` header. A request that changes state on the server is
+        ``Retry-After`` header and, on a 429 without one, the reset time in a
+        rate limit header. A request that changes state on the server is
         therefore repeated if a transient failure hides whether it succeeded.
 
         Returns:
@@ -534,25 +535,26 @@ class BaseApiPipeline(BasePipeline):
             self._http_client = client
         session = client.session
         adapter = self._rate_limited_adapter()
-        if adapter is not None and session.get_adapter("https://") is not adapter:
+        if session.get_adapter("https://") is not adapter:
             session.mount("https://", adapter)
             session.mount("http://", adapter)
         return session
 
-    def _rate_limited_adapter(self) -> Optional[RateLimitedHTTPAdapter]:
-        """Return the adapter pacing this pipeline's requests, or None without ``rate_limit``.
+    def _rate_limited_adapter(self) -> RateLimitedHTTPAdapter:
+        """Return the adapter this pipeline's requests are sent through.
 
-        One limiter per pipeline, mounted on each thread's session.
+        One per pipeline, mounted on each thread's session, with one limiter
+        when ``rate_limit`` is set.
         """
-        rate_limit = self.api_config.rate_limit
-        if rate_limit is None:
-            return None
         # Built once under a lock: two limiters would each admit the full rate.
         with _paced_adapter_guard:
             adapter = getattr(self, "_paced_adapter", None)
             if adapter is None:
-                limiter = RequestRateLimiter(
-                    rate_limit.requests, rate_limit.per_seconds
+                rate_limit = self.api_config.rate_limit
+                limiter = (
+                    RequestRateLimiter(rate_limit.requests, rate_limit.per_seconds)
+                    if rate_limit is not None
+                    else None
                 )
                 adapter = RateLimitedHTTPAdapter(limiter, pool_maxsize=_MAX_CONNECTIONS)
                 self._paced_adapter = adapter
